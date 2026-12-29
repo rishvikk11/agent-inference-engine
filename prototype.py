@@ -6,6 +6,8 @@ Step 2: open the weights file and see what is inside.
     .venv/bin/python prototype.py weights
 Step 3: build one layer by hand, checking each piece against `transformers`.
     .venv/bin/python prototype.py layer
+Step 4: run all 24 layers and score the vocabulary, checking after every layer.
+    .venv/bin/python prototype.py model
 """
 import json
 import sys
@@ -93,9 +95,11 @@ def show_weights():
 
 def rms_norm(x, weight):
     """Rescale each token's numbers to a typical size of 1, then apply learned weights."""
-    mean_square = x.pow(2).mean(dim=-1, keepdim=True)  # [len, 896] -> [len, 1]
+    small = x.float()  # always float32 here, as transformers does, so float64 checks line up
+    mean_square = small.pow(2).mean(dim=-1, keepdim=True)  # [len, 896] -> [len, 1]
     # 1e-6 is rms_norm_eps from the model config; it prevents dividing by zero.
-    return x / torch.sqrt(mean_square + 1e-6) * weight  # [len, 896], same shape as x
+    small = small * torch.rsqrt(mean_square + 1e-6)  # rsqrt(y) is 1 / sqrt(y)
+    return small.to(x.dtype) * weight  # [len, 896], same shape as x
 
 
 def silu(x):
@@ -140,7 +144,8 @@ def attend(q, k, v):
     length = q.shape[1]
     future = torch.ones(length, length, dtype=torch.bool).triu(1)  # [len, len], True above the diagonal
     scores = scores.masked_fill(future, float("-inf"))
-    percent = scores.softmax(dim=-1)  # [14, len, len], each row adds up to 1
+    # float32 softmax for the same reason as in rms_norm.
+    percent = scores.softmax(dim=-1, dtype=torch.float32).to(q.dtype)  # [14, len, len], rows add up to 1
     return percent @ v, percent       # [14, len, len] @ [14, len, 64] -> [14, len, 64]
 
 
@@ -166,6 +171,16 @@ def run_layer(x, weights, n, positions):
     x = x + attention(normed, weights, prefix + "self_attn.", positions)
     normed = rms_norm(x, weights[prefix + "post_attention_layernorm.weight"])
     return x + feed_forward(normed, weights, prefix + "mlp.")  # [len, 896], same shape as the input
+
+
+def run_model(ids, weights, positions):
+    """Token IDs in, a score for every vocabulary entry out."""
+    embedding = weights["model.embed_tokens.weight"]  # [151936, 896]
+    x = embedding[ids]  # [len] -> [len, 896]
+    for n in range(24):
+        x = run_layer(x, weights, n, positions)  # [len, 896]
+    x = rms_norm(x, weights["model.norm.weight"])  # [len, 896]
+    return x @ embedding.T  # [len, 896] @ [896, 151936] -> [len, 151936]
 
 
 def compare(name, ours, theirs):
@@ -244,8 +259,7 @@ def check_layer():
 
     # The whole layer, using only our own numbers from token IDs to output.
     # In float32, rounding builds up across the pieces and hides behind the softmax, so run both
-    # sides again in float64. About 5e-6 remains, because transformers always runs its norm and
-    # softmax in float32. A real bug shows up as a far larger difference.
+    # sides again in float64, where a difference that remains points to a real bug.
     model.double()
     with torch.no_grad():
         model(ids[None])  # [len] -> [1, len]; the hooks record the new values
@@ -253,8 +267,44 @@ def check_layer():
     compare("whole layer", run_layer(x.double(), weights64, 0, positions), seen["layer"][1])
 
 
+def check_model():
+    with open("reference.json") as f:
+        reference = json.load(f)
+    ids = torch.tensor(reference["prompt_ids"])  # [len]
+    positions = torch.arange(len(ids))           # [len]
+
+    # Run transformers in float64, record every layer's output, then free it before loading ours.
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL, revision=REVISION, dtype=torch.float32, attn_implementation="eager").double().eval()
+    theirs = []
+    for layer in model.model.layers:
+        layer.register_forward_hook(
+            lambda module, inputs, output: theirs.append(output[0]))  # [1, len, 896] -> [len, 896]
+    with torch.no_grad():
+        their_scores = model(ids[None]).logits[0]  # [1, len, 151936] -> [len, 151936]
+    del model
+
+    # float32 is what we will generate with, so check its prediction against the answer key.
+    weights = load_weights()
+    scores = run_model(ids, weights, positions)  # [len, 151936]
+    top = scores[-1].topk(2)  # [151936] -> the best 2 scores for the token after the prompt
+    print(f"float32: next token {top.indices[0].item()}, expected {reference['output_ids'][0]}, "
+          f"ahead of second place by {(top.values[0] - top.values[1]).item():.2f}, "
+          f"largest score difference {(scores - their_scores).abs().max().item():.1e}")
+    assert top.indices[0].item() == reference["output_ids"][0]
+
+    # float64 is for finding bugs: compare after every layer.
+    weights = {name: t.double() for name, t in weights.items()}
+    x = weights["model.embed_tokens.weight"][ids]  # [len] -> [len, 896]
+    for n in range(24):
+        x = run_layer(x, weights, n, positions)  # [len, 896]
+        compare(f"layer {n}", x, theirs[n])
+    scores = run_model(ids, weights, positions)  # [len, 151936]
+    compare("scores", scores, their_scores)
+
+
 if __name__ == "__main__":
-    commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer}
+    commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer, "model": check_model}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: prototype.py [{' | '.join(commands)}]")
     commands[sys.argv[1]]()
