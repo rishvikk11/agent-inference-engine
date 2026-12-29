@@ -8,9 +8,12 @@ Step 3: build one layer by hand, checking each piece against `transformers`.
     .venv/bin/python prototype.py layer
 Step 4: run all 24 layers and score the vocabulary, checking after every layer.
     .venv/bin/python prototype.py model
+Step 5: generate full answers without a KV cache and compare them with the answer key.
+    .venv/bin/python prototype.py generate
 """
 import json
 import sys
+import time
 
 import torch
 from huggingface_hub import hf_hub_download
@@ -20,8 +23,17 @@ from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb  # onl
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"  # pinned so the answer key can't shift
-PROMPT = "Explain what a GPU is in two sentences."
+PROMPTS = [
+    "Explain what a GPU is in two sentences.",
+    "What is 17 + 25? Reply with only the number.",
+    "Write a Python function that reverses a string.",
+    # A longer one, shaped like an agent reading the output of a tool.
+    "You ran a tool that lists test results. Summarize which tests failed and why.\n" + "\n".join(
+        f"test_{i:02d}: " + ("FAILED (timeout after 30 s)" if i % 7 == 3 else f"passed in {i * 13 % 50 + 5} ms")
+        for i in range(24)),
+]
 MAX_NEW_TOKENS = 64
+END_TOKENS = {151645, 151643}  # <|im_end|> and <|endoftext|>, from generation_config.json
 
 # making the reference output for a given prompt using the qwen model weights and transformers library to do arithmetic for predicted output
 def make_reference():
@@ -30,34 +42,36 @@ def make_reference():
     model = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, dtype=torch.float32)
     model.eval()
 
-    # The chat template adds the markers that say who is speaking.
-    text = tokenizer.apply_chat_template(
-        [{"role": "user", "content": PROMPT}], tokenize=False, add_generation_prompt=True
-    )
-    prompt_ids = tokenizer.encode(text, add_special_tokens=False)
-    ids = torch.tensor([prompt_ids])  # [prompt_len] -> [1, prompt_len]
-
-    with torch.no_grad():
-        out = model.generate(
-            ids,
-            attention_mask=torch.ones_like(ids),
-            max_new_tokens=MAX_NEW_TOKENS,
-            do_sample=False,         # greedy: always take the highest score
-            repetition_penalty=1.0,  # the model's default is 1.1, which changes greedy output
-            temperature=None, top_p=None, top_k=None,  # sampling settings, unused when greedy
+    answers = []
+    for prompt in PROMPTS:
+        # The chat template adds the markers that say who is speaking.
+        text = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
         )
-    output_ids = out[0, len(prompt_ids):].tolist()  # [1, total_len] -> [new_len]
+        prompt_ids = tokenizer.encode(text, add_special_tokens=False)
+        ids = torch.tensor([prompt_ids])  # [prompt_len] -> [1, prompt_len]
+
+        with torch.no_grad():
+            out = model.generate(
+                ids,
+                attention_mask=torch.ones_like(ids),
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,         # greedy: always take the highest score
+                repetition_penalty=1.0,  # the model's default is 1.1, which changes greedy output
+                temperature=None, top_p=None, top_k=None,  # sampling settings, unused when greedy
+            )
+        output_ids = out[0, len(prompt_ids):].tolist()  # [1, total_len] -> [new_len]
+        answers.append({"prompt": prompt, "prompt_ids": prompt_ids, "output_ids": output_ids})
+        print(f"--- {len(prompt_ids)} prompt tokens, {len(output_ids)} new tokens ---")
+        print(tokenizer.decode(output_ids))
 
     with open("reference.json", "w") as f:
-        json.dump({"model": MODEL, "revision": REVISION, "prompt": PROMPT,
-                   "prompt_ids": prompt_ids, "output_ids": output_ids}, f, indent=2)
+        json.dump({"model": MODEL, "revision": REVISION, "answers": answers}, f, indent=2)
 
-    print("--- text the model sees ---\n" + text)
-    print("--- first 5 prompt tokens ---")
-    for i in prompt_ids[:5]:
-        print(i, repr(tokenizer.decode([i])))
-    print(f"--- output: {len(prompt_ids)} prompt tokens, {len(output_ids)} new tokens ---")
-    print(tokenizer.decode(output_ids))
+
+def load_answers():
+    with open("reference.json") as f:
+        return json.load(f)["answers"]
 
 
 def load_weights():
@@ -173,14 +187,29 @@ def run_layer(x, weights, n, positions):
     return x + feed_forward(normed, weights, prefix + "mlp.")  # [len, 896], same shape as the input
 
 
-def run_model(ids, weights, positions):
-    """Token IDs in, a score for every vocabulary entry out."""
+def run_model(ids, weights, positions, last_only=False):
+    """Token IDs in, a score for every vocabulary entry out. last_only scores just the last token."""
     embedding = weights["model.embed_tokens.weight"]  # [151936, 896]
     x = embedding[ids]  # [len] -> [len, 896]
     for n in range(24):
         x = run_layer(x, weights, n, positions)  # [len, 896]
-    x = rms_norm(x, weights["model.norm.weight"])  # [len, 896]
-    return x @ embedding.T  # [len, 896] @ [896, 151936] -> [len, 151936]
+    if last_only:
+        x = x[-1:]  # [len, 896] -> [1, 896]
+    x = rms_norm(x, weights["model.norm.weight"])  # [len or 1, 896]
+    return x @ embedding.T  # [len or 1, 896] @ [896, 151936] -> [len or 1, 151936]
+
+
+def generate(prompt_ids, weights, max_new_tokens):
+    """Greedy generation without a cache: every step runs the model on the whole sequence again."""
+    ids = list(prompt_ids)
+    for _ in range(max_new_tokens):
+        positions = torch.arange(len(ids))  # [len]
+        scores = run_model(torch.tensor(ids), weights, positions, last_only=True)  # [1, 151936]
+        next_id = scores[0].argmax().item()
+        ids.append(next_id)
+        if next_id in END_TOKENS:
+            break
+    return ids[len(prompt_ids):]
 
 
 def compare(name, ours, theirs):
@@ -192,8 +221,7 @@ def compare(name, ours, theirs):
 
 def check_layer():
     weights = load_weights()
-    with open("reference.json") as f:
-        ids = torch.tensor(json.load(f)["prompt_ids"])  # [len]
+    ids = torch.tensor(load_answers()[0]["prompt_ids"])  # [len]
 
     # Run transformers once, recording what goes into and out of the pieces of layer 0.
     seen = {}  # piece name -> (input, output)
@@ -268,8 +296,7 @@ def check_layer():
 
 
 def check_model():
-    with open("reference.json") as f:
-        reference = json.load(f)
+    reference = load_answers()[0]
     ids = torch.tensor(reference["prompt_ids"])  # [len]
     positions = torch.arange(len(ids))           # [len]
 
@@ -303,8 +330,22 @@ def check_model():
     compare("scores", scores, their_scores)
 
 
+def check_generate():
+    weights = load_weights()
+    for answer in load_answers():
+        prompt_len, expected = len(answer["prompt_ids"]), answer["output_ids"]
+        start = time.perf_counter()
+        ours = generate(answer["prompt_ids"], weights, MAX_NEW_TOKENS)
+        seconds = time.perf_counter() - start
+        processed = sum(prompt_len + i for i in range(len(ours)))
+        print(f"{prompt_len:4} prompt tokens, {len(ours):3} new: match={ours == expected}, "
+              f"{seconds:.1f} s, {processed:,} tokens processed")
+        assert ours == expected
+
+
 if __name__ == "__main__":
-    commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer, "model": check_model}
+    commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer, "model": check_model,
+                "generate": check_generate}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: prototype.py [{' | '.join(commands)}]")
     commands[sys.argv[1]]()
