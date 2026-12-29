@@ -4,6 +4,8 @@ Step 1: save the output of Hugging Face `transformers` as our answer key.
     .venv/bin/python prototype.py reference
 Step 2: open the weights file and see what is inside.
     .venv/bin/python prototype.py weights
+Step 3: build one layer by hand, checking each piece against `transformers`.
+    .venv/bin/python prototype.py layer
 """
 import json
 import sys
@@ -12,6 +14,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers.models.qwen2.modeling_qwen2 import apply_rotary_pos_emb  # only to check ours
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"  # pinned so the answer key can't shift
@@ -88,8 +91,170 @@ def show_weights():
     print(f"--- {len(shapes)} identical layers, {len(weights)} tensors, {total:,} numbers in total ---")
 
 
+def rms_norm(x, weight):
+    """Rescale each token's numbers to a typical size of 1, then apply learned weights."""
+    mean_square = x.pow(2).mean(dim=-1, keepdim=True)  # [len, 896] -> [len, 1]
+    # 1e-6 is rms_norm_eps from the model config; it prevents dividing by zero.
+    return x / torch.sqrt(mean_square + 1e-6) * weight  # [len, 896], same shape as x
+
+
+def silu(x):
+    """Large positive numbers pass through almost unchanged; large negatives go to about 0."""
+    return x * torch.sigmoid(x)
+
+
+def feed_forward(x, weights, prefix):
+    """Process each token on its own: widen, gate, shrink. Weights are stored [output, input]."""
+    gate = silu(x @ weights[prefix + "gate_proj.weight"].T)  # [len, 896] @ [896, 4864] -> [len, 4864]
+    up = x @ weights[prefix + "up_proj.weight"].T            # [len, 896] @ [896, 4864] -> [len, 4864]
+    return (gate * up) @ weights[prefix + "down_proj.weight"].T  # [len, 4864] @ [4864, 896] -> [len, 896]
+
+
+def project(x, weights, name):
+    """Matrix multiply plus a learned bias. Weights are stored [output, input]."""
+    return x @ weights[name + ".weight"].T + weights[name + ".bias"]  # [len, 896] -> [len, output]
+
+
+def split_heads(x):
+    """Cut each token's numbers into heads of 64, and put the head dimension first."""
+    length = x.shape[0]
+    x = x.view(length, -1, 64)  # [len, heads * 64] -> [len, heads, 64]
+    return x.transpose(0, 1)    # [len, heads, 64] -> [heads, len, 64]
+
+
+def rotate(x, positions):
+    """RoPE: turn each pair of numbers by an angle that grows with the token's position."""
+    # One speed per pair, from fast (1 radian per position) to very slow. 1e6 is rope_theta.
+    speeds = 1.0 / 1_000_000 ** (torch.arange(0, 64, 2) / 64)  # [32]
+    angles = positions[:, None] * speeds                       # [len, 1] * [32] -> [len, 32]
+    cos, sin = angles.cos(), angles.sin()                      # [len, 32] each
+    a, b = x[..., :32], x[..., 32:]  # [heads, len, 64] -> two [heads, len, 32]; pair i is (a[i], b[i])
+    return torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)  # -> [heads, len, 64]
+
+
+def attend(q, k, v):
+    """Match queries to keys, block the future, and blend the values. Returns (blend, percentages)."""
+    k = k.repeat_interleave(7, dim=0)  # [2, len, 64] -> [14, len, 64]: heads 0-6 share key head 0
+    v = v.repeat_interleave(7, dim=0)  # [2, len, 64] -> [14, len, 64]
+    scores = q @ k.transpose(1, 2) / 64 ** 0.5  # [14, len, 64] @ [14, 64, len] -> [14, len, len]
+    length = q.shape[1]
+    future = torch.ones(length, length, dtype=torch.bool).triu(1)  # [len, len], True above the diagonal
+    scores = scores.masked_fill(future, float("-inf"))
+    percent = scores.softmax(dim=-1)  # [14, len, len], each row adds up to 1
+    return percent @ v, percent       # [14, len, len] @ [14, len, 64] -> [14, len, 64]
+
+
+def combine_heads(blend, weights, prefix):
+    """Lay the heads side by side again, then mix them with o_proj (which has no bias)."""
+    x = blend.transpose(0, 1)         # [14, len, 64] -> [len, 14, 64]
+    x = x.reshape(x.shape[0], 896)    # [len, 14, 64] -> [len, 896]
+    return x @ weights[prefix + "o_proj.weight"].T  # [len, 896] @ [896, 896] -> [len, 896]
+
+
+def attention(x, weights, prefix, positions):
+    q = split_heads(project(x, weights, prefix + "q_proj"))  # [len, 896] -> [14, len, 64]
+    k = split_heads(project(x, weights, prefix + "k_proj"))  # [len, 896] -> [2, len, 64]
+    v = split_heads(project(x, weights, prefix + "v_proj"))  # [len, 896] -> [2, len, 64]
+    blend, _ = attend(rotate(q, positions), rotate(k, positions), v)  # [14, len, 64]
+    return combine_heads(blend, weights, prefix)  # [14, len, 64] -> [len, 896]
+
+
+def run_layer(x, weights, n, positions):
+    """One full layer. Each part's result is added to x, not swapped in for it."""
+    prefix = f"model.layers.{n}."
+    normed = rms_norm(x, weights[prefix + "input_layernorm.weight"])
+    x = x + attention(normed, weights, prefix + "self_attn.", positions)
+    normed = rms_norm(x, weights[prefix + "post_attention_layernorm.weight"])
+    return x + feed_forward(normed, weights, prefix + "mlp.")  # [len, 896], same shape as the input
+
+
+def compare(name, ours, theirs):
+    assert ours.shape == theirs.shape, f"{name}: {ours.shape} vs {theirs.shape}"
+    diff = (ours - theirs).abs().max().item()
+    print(f"{name:12} largest difference {diff:.2e}, largest value {theirs.abs().max().item():.2f}")
+    assert torch.allclose(ours, theirs, rtol=1e-4, atol=1e-5), f"{name} does not match"
+
+
+def check_layer():
+    weights = load_weights()
+    with open("reference.json") as f:
+        ids = torch.tensor(json.load(f)["prompt_ids"])  # [len]
+
+    # Run transformers once, recording what goes into and out of the pieces of layer 0.
+    seen = {}  # piece name -> (input, output)
+    # "eager" is the transformers attention code that also returns its percentages.
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL, revision=REVISION, dtype=torch.float32, attn_implementation="eager")
+    model.eval()
+
+    def record(name):
+        def hook(module, inputs, output):
+            seen[name] = (inputs[0][0], output[0])  # both [1, len, 896] -> [len, 896]
+        return hook
+
+    model.model.layers[0].input_layernorm.register_forward_hook(record("norm"))
+    model.model.layers[0].mlp.register_forward_hook(record("feed_forward"))
+    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        getattr(model.model.layers[0].self_attn, name).register_forward_hook(record(name))
+    model.model.layers[0].register_forward_hook(record("layer"))
+    model.model.layers[0].self_attn.register_forward_hook(
+        lambda module, inputs, output: seen.update(percent=output[1][0]))  # [1, 14, len, len] -> [14, len, len]
+    model.model.rotary_emb.register_forward_hook(
+        lambda module, inputs, output: seen.update(cos_sin=output))  # two [1, len, 64]
+    with torch.no_grad():
+        model(ids[None])  # [len] -> [1, len]
+
+    # Ours.
+    x = weights["model.embed_tokens.weight"][ids]  # [len] -> [len, 896]
+    compare("embedding", x, seen["norm"][0])
+    normed = rms_norm(x, weights["model.layers.0.input_layernorm.weight"])  # [len, 896]
+    compare("norm", normed, seen["norm"][1])
+
+    # Attention, step 1: queries, keys and values.
+    attn = "model.layers.0.self_attn."
+    q = project(normed, weights, attn + "q_proj")  # [len, 896] -> [len, 896]
+    k = project(normed, weights, attn + "k_proj")  # [len, 896] -> [len, 128]
+    v = project(normed, weights, attn + "v_proj")  # [len, 896] -> [len, 128]
+    compare("q_proj", q, seen["q_proj"][1])
+    compare("k_proj", k, seen["k_proj"][1])
+    compare("v_proj", v, seen["v_proj"][1])
+    # From here use their q, k and v, so tiny rounding differences above don't grow in the softmax
+    # and each check tests only its own piece.
+    q, k, v = (split_heads(seen[name][1]) for name in ("q_proj", "k_proj", "v_proj"))  # [heads, len, 64]
+    print("after splitting into heads: q", list(q.shape), " k", list(k.shape), " v", list(v.shape))
+
+    # Attention, step 2: rotate queries and keys by position. Values are left alone.
+    their_q, their_k = apply_rotary_pos_emb(q[None], k[None], *seen["cos_sin"])  # [1, heads, len, 64]
+    positions = torch.arange(len(ids))  # [len]: 0, 1, 2, ...
+    q, k = rotate(q, positions), rotate(k, positions)  # shapes unchanged
+    compare("rotated q", q, their_q[0])
+    compare("rotated k", k, their_k[0])
+
+    # Attention, step 3: match and blend. What transformers feeds to o_proj is its blended values.
+    blend, percent = attend(q, k, v)  # [14, len, 64], [14, len, len]
+    compare("percentages", percent, seen["percent"])
+    compare("blend", blend, split_heads(seen["o_proj"][0]))  # [len, 896] -> [14, len, 64]
+
+    # Attention, step 4: combine the heads.
+    compare("combined", combine_heads(blend, weights, attn), seen["o_proj"][1])
+
+    # Feed-forward, given the input transformers gave its own.
+    ff_in, ff_out = seen["feed_forward"]
+    compare("feed_forward", feed_forward(ff_in, weights, "model.layers.0.mlp."), ff_out)
+
+    # The whole layer, using only our own numbers from token IDs to output.
+    # In float32, rounding builds up across the pieces and hides behind the softmax, so run both
+    # sides again in float64. About 5e-6 remains, because transformers always runs its norm and
+    # softmax in float32. A real bug shows up as a far larger difference.
+    model.double()
+    with torch.no_grad():
+        model(ids[None])  # [len] -> [1, len]; the hooks record the new values
+    weights64 = {name: t.double() for name, t in weights.items() if name.startswith("model.layers.0.")}
+    compare("whole layer", run_layer(x.double(), weights64, 0, positions), seen["layer"][1])
+
+
 if __name__ == "__main__":
-    commands = {"reference": make_reference, "weights": show_weights}
+    commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: prototype.py [{' | '.join(commands)}]")
     commands[sys.argv[1]]()
