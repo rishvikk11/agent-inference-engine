@@ -1,0 +1,61 @@
+{
+  "command": ".venv/bin/python prototype.py benchmark",
+  "date": "2026-12-29",
+  "hardware": "Apple M3 CPU",
+  "threads": 4,
+  "torch": "2.16.0",
+  "dtype": "float32",
+  "runs": 3,
+  "results": [
+    {
+      "prompt_tokens": 39,
+      "new_tokens": 49,
+      "no_cache": {
+        "total_seconds": [
+          4.854,
+          4.962,
+          4.877
+        ],
+        "median_total_seconds": 4.877,
+        "median_first_step_ms": 88.1,
+        "median_later_step_ms": 92.3
+      },
+      "with_cache": {
+        "total_seconds": [
+          1.721,
+          1.794,
+          1.73
+        ],
+        "median_total_seconds": 1.73,
+        "median_first_step_ms": 85.3,
+        "median_later_step_ms": 34.2
+      },
+      "speedup": 2.82
+    },
+    {
+      "prompt_tokens": 337,
+      "new_tokens": 64,
+      "no_cache": {
+        "total_seconds": [
+          20.064,
+          20.271,
+          20.255
+        ],
+        "median_total_seconds": 20.255,
+        "median_first_step_ms": 289.8,
+        "median_later_step_ms": 316.3
+      },
+      "with_cache": {
+        "total_seconds": [
+          2.609,
+          2.602,
+          2.638
+        ],
+        "median_total_seconds": 2.609,
+        "median_first_step_ms": 293.0,
+        "median_later_step_ms": 36.7
+      },
+      "speedup": 7.76
+    }
+  ]
+}

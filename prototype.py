@@ -8,10 +8,15 @@ Step 3: build one layer by hand, checking each piece against `transformers`.
     .venv/bin/python prototype.py layer
 Step 4: run all 24 layers and score the vocabulary, checking after every layer.
     .venv/bin/python prototype.py model
-Step 5: generate full answers without a KV cache and compare them with the answer key.
+Steps 5 and 6: generate full answers without and with a KV cache, and compare with the answer key.
     .venv/bin/python prototype.py generate
+Step 6: time both versions and save the numbers in results/.
+    .venv/bin/python prototype.py benchmark
 """
 import json
+import os
+import statistics
+import subprocess
 import sys
 import time
 
@@ -152,15 +157,17 @@ def rotate(x, positions):
 
 def attend(q, k, v):
     """Match queries to keys, block the future, and blend the values. Returns (blend, percentages)."""
-    k = k.repeat_interleave(7, dim=0)  # [2, len, 64] -> [14, len, 64]: heads 0-6 share key head 0
-    v = v.repeat_interleave(7, dim=0)  # [2, len, 64] -> [14, len, 64]
-    scores = q @ k.transpose(1, 2) / 64 ** 0.5  # [14, len, 64] @ [14, 64, len] -> [14, len, len]
-    length = q.shape[1]
-    future = torch.ones(length, length, dtype=torch.bool).triu(1)  # [len, len], True above the diagonal
+    # len is the tokens being processed now; total also counts the cached ones before them.
+    k = k.repeat_interleave(7, dim=0)  # [2, total, 64] -> [14, total, 64]: heads 0-6 share key head 0
+    v = v.repeat_interleave(7, dim=0)  # [2, total, 64] -> [14, total, 64]
+    scores = q @ k.transpose(1, 2) / 64 ** 0.5  # [14, len, 64] @ [14, 64, total] -> [14, len, total]
+    length, total = q.shape[1], k.shape[1]
+    # Row i is the token at position (total - length + i); True marks the columns after it.
+    future = torch.ones(length, total, dtype=torch.bool).triu(1 + total - length)  # [len, total]
     scores = scores.masked_fill(future, float("-inf"))
     # float32 softmax for the same reason as in rms_norm.
-    percent = scores.softmax(dim=-1, dtype=torch.float32).to(q.dtype)  # [14, len, len], rows add up to 1
-    return percent @ v, percent       # [14, len, len] @ [14, len, 64] -> [14, len, 64]
+    percent = scores.softmax(dim=-1, dtype=torch.float32).to(q.dtype)  # [14, len, total], rows add up to 1
+    return percent @ v, percent       # [14, len, total] @ [14, total, 64] -> [14, len, 64]
 
 
 def combine_heads(blend, weights, prefix):
@@ -170,43 +177,59 @@ def combine_heads(blend, weights, prefix):
     return x @ weights[prefix + "o_proj.weight"].T  # [len, 896] @ [896, 896] -> [len, 896]
 
 
-def attention(x, weights, prefix, positions):
+def attention(x, weights, prefix, positions, saved=None):
+    """saved is this layer's part of the KV cache: a dict that holds "k" and "v" after the first step."""
     q = split_heads(project(x, weights, prefix + "q_proj"))  # [len, 896] -> [14, len, 64]
     k = split_heads(project(x, weights, prefix + "k_proj"))  # [len, 896] -> [2, len, 64]
     v = split_heads(project(x, weights, prefix + "v_proj"))  # [len, 896] -> [2, len, 64]
-    blend, _ = attend(rotate(q, positions), rotate(k, positions), v)  # [14, len, 64]
+    q, k = rotate(q, positions), rotate(k, positions)
+    if saved is not None:
+        if saved:  # put the earlier tokens' keys and values in front of the new ones
+            k = torch.cat([saved["k"], k], dim=1)  # [2, cached, 64] + [2, len, 64] -> [2, total, 64]
+            v = torch.cat([saved["v"], v], dim=1)  # [2, cached, 64] + [2, len, 64] -> [2, total, 64]
+        saved["k"], saved["v"] = k, v  # keys are saved already rotated, so they never change
+    blend, _ = attend(q, k, v)  # [14, len, 64]
     return combine_heads(blend, weights, prefix)  # [14, len, 64] -> [len, 896]
 
 
-def run_layer(x, weights, n, positions):
+def run_layer(x, weights, n, positions, saved=None):
     """One full layer. Each part's result is added to x, not swapped in for it."""
     prefix = f"model.layers.{n}."
     normed = rms_norm(x, weights[prefix + "input_layernorm.weight"])
-    x = x + attention(normed, weights, prefix + "self_attn.", positions)
+    x = x + attention(normed, weights, prefix + "self_attn.", positions, saved)
     normed = rms_norm(x, weights[prefix + "post_attention_layernorm.weight"])
     return x + feed_forward(normed, weights, prefix + "mlp.")  # [len, 896], same shape as the input
 
 
-def run_model(ids, weights, positions, last_only=False):
-    """Token IDs in, a score for every vocabulary entry out. last_only scores just the last token."""
+def run_model(ids, weights, positions, last_only=False, cache=None):
+    """Token IDs in, a score for every vocabulary entry out. last_only scores just the last token.
+    cache is a list of 24 dicts, one per layer, or None to run without one."""
     embedding = weights["model.embed_tokens.weight"]  # [151936, 896]
     x = embedding[ids]  # [len] -> [len, 896]
     for n in range(24):
-        x = run_layer(x, weights, n, positions)  # [len, 896]
+        x = run_layer(x, weights, n, positions, cache[n] if cache else None)  # [len, 896]
     if last_only:
         x = x[-1:]  # [len, 896] -> [1, 896]
     x = rms_norm(x, weights["model.norm.weight"])  # [len or 1, 896]
     return x @ embedding.T  # [len or 1, 896] @ [896, 151936] -> [len or 1, 151936]
 
 
-def generate(prompt_ids, weights, max_new_tokens):
-    """Greedy generation without a cache: every step runs the model on the whole sequence again."""
+def generate(prompt_ids, weights, max_new_tokens, use_cache, step_seconds=None):
+    """Greedy generation. With a cache, each step runs only the tokens the cache hasn't seen."""
     ids = list(prompt_ids)
+    cache = [{} for _ in range(24)] if use_cache else None
+    cached = 0  # how many tokens the cache holds
     for _ in range(max_new_tokens):
-        positions = torch.arange(len(ids))  # [len]
-        scores = run_model(torch.tensor(ids), weights, positions, last_only=True)  # [1, 151936]
+        start = time.perf_counter()
+        # First step: the whole prompt. Later: one token with a cache, everything without.
+        positions = torch.arange(cached, len(ids))  # [len]
+        scores = run_model(torch.tensor(ids[cached:]), weights, positions, last_only=True, cache=cache)  # [1, 151936]
+        if use_cache:
+            cached = len(ids)
         next_id = scores[0].argmax().item()
         ids.append(next_id)
+        if step_seconds is not None:
+            step_seconds.append(time.perf_counter() - start)
         if next_id in END_TOKENS:
             break
     return ids[len(prompt_ids):]
@@ -334,18 +357,55 @@ def check_generate():
     weights = load_weights()
     for answer in load_answers():
         prompt_len, expected = len(answer["prompt_ids"]), answer["output_ids"]
-        start = time.perf_counter()
-        ours = generate(answer["prompt_ids"], weights, MAX_NEW_TOKENS)
-        seconds = time.perf_counter() - start
-        processed = sum(prompt_len + i for i in range(len(ours)))
-        print(f"{prompt_len:4} prompt tokens, {len(ours):3} new: match={ours == expected}, "
-              f"{seconds:.1f} s, {processed:,} tokens processed")
-        assert ours == expected
+        print(f"{prompt_len} prompt tokens, {len(expected)} new")
+        for use_cache in (False, True):
+            ours = generate(answer["prompt_ids"], weights, MAX_NEW_TOKENS, use_cache)
+            if use_cache:
+                processed = prompt_len + len(ours) - 1
+            else:
+                processed = sum(prompt_len + i for i in range(len(ours)))
+            print(f"  {'with cache' if use_cache else 'no cache':10}  match={ours == expected}, "
+                  f"{processed:,} tokens processed")
+            assert ours == expected
+
+
+def benchmark():
+    runs = 3
+    weights = load_weights()
+    answers = load_answers()
+    generate(answers[1]["prompt_ids"], weights, 3, True)  # warm up, not timed
+    chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
+    report = {"command": ".venv/bin/python prototype.py benchmark", "date": time.strftime("%Y-%m-%d"),
+              "hardware": chip.stdout.strip() + " CPU", "threads": torch.get_num_threads(),
+              "torch": torch.__version__, "dtype": "float32", "runs": runs, "results": []}
+    for answer in (answers[0], answers[3]):  # the short and the long prompt
+        steps = {False: [], True: []}  # use_cache -> one list of step times per run
+        for _ in range(runs):
+            for use_cache in (False, True):  # take turns, so a slow moment can't favor one side
+                step_seconds = []
+                ours = generate(answer["prompt_ids"], weights, MAX_NEW_TOKENS, use_cache, step_seconds)
+                assert ours == answer["output_ids"]
+                steps[use_cache].append(step_seconds)
+        result = {"prompt_tokens": len(answer["prompt_ids"]), "new_tokens": len(answer["output_ids"])}
+        for use_cache, name in ((False, "no_cache"), (True, "with_cache")):
+            result[name] = {
+                "total_seconds": [round(sum(run), 3) for run in steps[use_cache]],
+                "median_total_seconds": round(statistics.median(sum(run) for run in steps[use_cache]), 3),
+                "median_first_step_ms": round(1000 * statistics.median(run[0] for run in steps[use_cache]), 1),
+                "median_later_step_ms": round(1000 * statistics.median(
+                    t for run in steps[use_cache] for t in run[1:]), 1)}
+        result["speedup"] = round(result["no_cache"]["median_total_seconds"]
+                                  / result["with_cache"]["median_total_seconds"], 2)
+        report["results"].append(result)
+    os.makedirs("results", exist_ok=True)
+    with open("results/stage1_kv_cache.json", "w") as f:
+        json.dump(report, f, indent=2)
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
     commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer, "model": check_model,
-                "generate": check_generate}
+                "generate": check_generate, "benchmark": benchmark}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: prototype.py [{' | '.join(commands)}]")
     commands[sys.argv[1]]()
