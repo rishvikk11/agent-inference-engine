@@ -1,3 +1,5 @@
 # compiled engine
 /engine
 __pycache__/
+# made by prototype.py export
+/expected/

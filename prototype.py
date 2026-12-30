@@ -12,6 +12,8 @@ Steps 5 and 6: generate full answers without and with a KV cache, and compare wi
     .venv/bin/python prototype.py generate
 Step 6: time both versions and save the numbers in results/.
     .venv/bin/python prototype.py benchmark
+Stage 2: save our numbers at every point in the model, for engine.cpp to compare with.
+    .venv/bin/python prototype.py export
 """
 import json
 import os
@@ -403,9 +405,41 @@ def benchmark():
     print(json.dumps(report, indent=2))
 
 
+def export():
+    """Write expected/: the first prompt's IDs as text, and raw float32 numbers, row after row."""
+    weights = load_weights()
+    prompt_ids = load_answers()[0]["prompt_ids"]
+    ids, positions = torch.tensor(prompt_ids), torch.arange(len(prompt_ids))  # [len], [len]
+    os.makedirs("expected", exist_ok=True)
+
+    def save(name, x):
+        x.contiguous().numpy().tofile(f"expected/{name}.bin")
+
+    with open("expected/ids.txt", "w") as f:
+        f.write(" ".join(str(i) for i in prompt_ids) + "\n")
+    x = weights["model.embed_tokens.weight"][ids]  # [len] -> [len, 896]
+    save("embedding", x)
+
+    # The pieces of layer 0, in the same order as run_layer.
+    layer = "model.layers.0."
+    normed = rms_norm(x, weights[layer + "input_layernorm.weight"])  # [len, 896]
+    save("norm", normed)
+    attended = attention(normed, weights, layer + "self_attn.", positions)  # [len, 896]
+    save("attention", attended)
+    ff_in = rms_norm(x + attended, weights[layer + "post_attention_layernorm.weight"])  # [len, 896]
+    save("feed_forward_in", ff_in)
+    save("feed_forward", feed_forward(ff_in, weights, layer + "mlp."))  # [len, 896]
+
+    for n in range(24):
+        x = run_layer(x, weights, n, positions)  # [len, 896]
+        save(f"layer_{n}", x)
+    save("scores", run_model(ids, weights, positions))  # [len, 151936]
+    print(f"saved {len(os.listdir('expected'))} files in expected/")
+
+
 if __name__ == "__main__":
     commands = {"reference": make_reference, "weights": show_weights, "layer": check_layer, "model": check_model,
-                "generate": check_generate, "benchmark": benchmark}
+                "generate": check_generate, "benchmark": benchmark, "export": export}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(f"usage: prototype.py [{' | '.join(commands)}]")
     commands[sys.argv[1]]()

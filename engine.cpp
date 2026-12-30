@@ -3,9 +3,11 @@
 // Build: c++ -std=c++17 -O2 -Wall -Wextra engine.cpp -o engine
 // Step 1, load the weights and print a few: ./engine weights
 // Step 2, time matrix multiply:             ./engine matmul
+// Step 3, check the pieces of one layer:    ./engine layer   (after: prototype.py export)
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -143,6 +145,37 @@ Tensor matmul_simple(const Tensor& x, const Tensor& w) {
     return out;
 }
 
+// Look up each token's row in the embedding table.
+Tensor embed(const std::vector<int>& ids, const Tensor& table) {
+    Tensor x{int64_t(ids.size()), table.cols, std::vector<float>(ids.size() * table.cols)};  // [len, 896]
+    for (size_t t = 0; t < ids.size(); t++)
+        std::copy_n(&table.data[ids[t] * table.cols], table.cols, &x.data[t * table.cols]);
+    return x;
+}
+
+// Rescale each token's numbers to a typical size of 1, then apply the learned weights.
+Tensor rms_norm(const Tensor& x, const Tensor& weight) {
+    Tensor out = x;  // [len, 896], a copy
+    for (int64_t t = 0; t < x.rows; t++) {
+        float* token = &out.data[t * x.cols];
+        float mean_square = dot(token, token, x.cols) / x.cols;
+        float scale = 1 / std::sqrt(mean_square + 1e-6f);  // 1e-6 is rms_norm_eps from the config
+        for (int64_t i = 0; i < x.cols; i++) token[i] *= scale * weight.data[i];
+    }
+    return out;
+}
+
+// Large positive numbers pass through almost unchanged; large negatives go to about 0.
+float silu(float x) { return x / (1 + std::exp(-x)); }
+
+// Process each token on its own: widen, gate, shrink.
+Tensor feed_forward(const Tensor& x, const Weights& w, const std::string& prefix) {
+    Tensor gate = matmul(x, w.at(prefix + "gate_proj.weight"));  // [len, 896] -> [len, 4864]
+    Tensor up = matmul(x, w.at(prefix + "up_proj.weight"));      // [len, 896] -> [len, 4864]
+    for (size_t i = 0; i < up.data.size(); i++) up.data[i] *= silu(gate.data[i]);
+    return matmul(up, w.at(prefix + "down_proj.weight"));        // [len, 4864] -> [len, 896]
+}
+
 // Where Hugging Face saved the model, at the same pinned revision as prototype.py.
 std::string model_path() {
     const char* home = std::getenv("HOME");
@@ -208,12 +241,61 @@ void time_matmul() {
     time_matmul_on(take_rows(embedding, 2610, 4), embedding);  // the final scoring step uses this size
 }
 
+// Numbers saved by `prototype.py export`.
+Tensor load_expected(const std::string& name, int64_t rows, int64_t cols) {
+    Tensor t{rows, cols, std::vector<float>(rows * cols)};
+    std::ifstream file("expected/" + name + ".bin", std::ios::binary);
+    file.read(reinterpret_cast<char*>(t.data.data()), t.data.size() * sizeof(float));
+    if (!file || file.peek() != EOF)
+        throw std::runtime_error("expected/" + name + ".bin is missing or the wrong size; run prototype.py export");
+    return t;
+}
+
+std::vector<int> load_ids() {
+    std::ifstream file("expected/ids.txt");
+    std::vector<int> ids;
+    for (int id; file >> id;) ids.push_back(id);
+    if (ids.empty()) throw std::runtime_error("expected/ids.txt is missing; run prototype.py export");
+    return ids;
+}
+
+// Each token is judged against its own largest value, because sizes differ a lot between tokens.
+void compare(const std::string& name, const Tensor& ours) {
+    Tensor theirs = load_expected(name, ours.rows, ours.cols);
+    float worst = 0;
+    for (int64_t t = 0; t < ours.rows; t++) {
+        float gap = 0, largest = 0;
+        for (int64_t i = t * ours.cols; i < (t + 1) * ours.cols; i++) {
+            if (!std::isfinite(ours.data[i])) throw std::runtime_error(name + " has a number that is not finite");
+            gap = std::max(gap, std::abs(ours.data[i] - theirs.data[i]));
+            largest = std::max(largest, std::abs(theirs.data[i]));
+        }
+        worst = std::max(worst, gap / largest);
+    }
+    std::printf("%-16s worst token is off by %.1e of its largest value\n", name.c_str(), worst);
+    if (worst > 1e-4f) throw std::runtime_error(name + " does not match");
+}
+
+void check_layer() {
+    Weights w = load_weights(model_path());
+    std::vector<int> ids = load_ids();
+    const std::string layer = "model.layers.0.";
+    Tensor x = embed(ids, w.at("model.embed_tokens.weight"));  // [len, 896]
+    compare("embedding", x);
+    Tensor normed = rms_norm(x, w.at(layer + "input_layernorm.weight"));  // [len, 896]
+    compare("norm", normed);
+    // Attention isn't written yet, so give feed-forward the input Python gave its own.
+    Tensor ff_in = load_expected("feed_forward_in", x.rows, x.cols);  // [len, 896]
+    compare("feed_forward", feed_forward(ff_in, w, layer + "mlp."));
+}
+
 int main(int argc, char** argv) {
     std::string command = argc == 2 ? argv[1] : "";
     try {
         if (command == "weights") show_weights();
         else if (command == "matmul") time_matmul();
-        else { std::fprintf(stderr, "usage: ./engine [weights | matmul]\n"); return 1; }
+        else if (command == "layer") check_layer();
+        else { std::fprintf(stderr, "usage: ./engine [weights | matmul | layer]\n"); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
