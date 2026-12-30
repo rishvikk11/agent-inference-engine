@@ -4,6 +4,7 @@
 // Step 1, load the weights and print a few: ./engine weights
 // Step 2, time matrix multiply:             ./engine matmul
 // Step 3, check the pieces of one layer:    ./engine layer   (after: prototype.py export)
+//         check all 24 layers and scores:   ./engine model
 
 #include <algorithm>
 #include <chrono>
@@ -148,6 +149,12 @@ Tensor matmul_simple(const Tensor& x, const Tensor& w) {
     return out;
 }
 
+// Rows first..first+count-1 of a tensor, copied into a new one.
+Tensor take_rows(const Tensor& t, int64_t first, int64_t count) {
+    auto start = t.data.begin() + first * t.cols;
+    return {count, t.cols, std::vector<float>(start, start + count * t.cols)};
+}
+
 // Look up each token's row in the embedding table.
 Tensor embed(const std::vector<int>& ids, const Tensor& table) {
     Tensor x{int64_t(ids.size()), table.cols, std::vector<float>(ids.size() * table.cols)};  // [len, 896]
@@ -257,6 +264,25 @@ void run_layer(Tensor& x, const Weights& w, int n, int first_position) {
     add(x, feed_forward(rms_norm(x, w.at(layer + "post_attention_layernorm.weight")), w, layer + "mlp."));
 }
 
+// Turn each token's 896 numbers into a score for every vocabulary entry.
+Tensor score(const Tensor& x, const Weights& w) {
+    // The embedding table is used at both ends: [len, 896] x [151936, 896] -> [len, 151936]
+    return matmul(rms_norm(x, w.at("model.norm.weight")), w.at("model.embed_tokens.weight"));
+}
+
+// Token IDs in, scores for the token that comes after the last one out: [1, 151936].
+Tensor run_model(const std::vector<int>& ids, const Weights& w, int first_position) {
+    Tensor x = embed(ids, w.at("model.embed_tokens.weight"));  // [len, 896]
+    for (int n = 0; n < LAYERS; n++) run_layer(x, w, n, first_position);
+    return score(take_rows(x, x.rows - 1, 1), w);  // [len, 896] -> [1, 896] -> [1, 151936]
+}
+
+// The column with the highest score in one row.
+int best(const Tensor& scores, int64_t row) {
+    auto start = scores.data.begin() + row * scores.cols;
+    return int(std::max_element(start, start + scores.cols) - start);
+}
+
 // Where Hugging Face saved the model, at the same pinned revision as prototype.py.
 std::string model_path() {
     const char* home = std::getenv("HOME");
@@ -280,12 +306,6 @@ void show_weights() {
     show("model.embed_tokens.weight", 2610);  // the token "You"
     show("model.layers.0.self_attn.k_proj.weight", 5);
     show("model.layers.23.mlp.down_proj.weight", 895);
-}
-
-// Rows first..first+count-1 of a tensor, copied into a new one.
-Tensor take_rows(const Tensor& t, int64_t first, int64_t count) {
-    auto start = t.data.begin() + first * t.cols;
-    return {count, t.cols, std::vector<float>(start, start + count * t.cols)};
 }
 
 template <typename F>
@@ -374,13 +394,35 @@ void check_layer() {
     compare("layer_0", x);
 }
 
+void check_model() {
+    Weights w = load_weights(model_path());
+    std::vector<int> ids = load_ids();
+    Tensor x = embed(ids, w.at("model.embed_tokens.weight"));  // [len, 896]
+    for (int n = 0; n < LAYERS; n++) {
+        run_layer(x, w, n, 0);
+        compare("layer_" + std::to_string(n), x);
+    }
+    Tensor scores = score(x, w);  // [len, 151936]
+    compare("scores", scores);
+
+    Tensor python = load_expected("scores", scores.rows, scores.cols);
+    int same = 0;
+    for (int64_t t = 0; t < scores.rows; t++) same += best(scores, t) == best(python, t);
+    std::printf("same top token as Python after %d of %lld prompt tokens\n", same, (long long)scores.rows);
+
+    int next = best(run_model(ids, w, 0), 0);
+    std::printf("next token: %d, Python: %d\n", next, best(python, python.rows - 1));
+    if (same != scores.rows || next != best(python, python.rows - 1)) throw std::runtime_error("top tokens differ");
+}
+
 int main(int argc, char** argv) {
     std::string command = argc == 2 ? argv[1] : "";
     try {
         if (command == "weights") show_weights();
         else if (command == "matmul") time_matmul();
         else if (command == "layer") check_layer();
-        else { std::fprintf(stderr, "usage: ./engine [weights | matmul | layer]\n"); return 1; }
+        else if (command == "model") check_model();
+        else { std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model]\n"); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
