@@ -21,7 +21,10 @@
 const int LAYERS = 24;
 const int HIDDEN = 896;       // numbers per token between layers
 const int FF_HIDDEN = 4864;   // numbers per token inside the feed-forward part
-const int KV_SIZE = 128;      // 2 key/value heads x 64
+const int HEAD = 64;          // numbers per head
+const int HEADS = 14;         // query heads
+const int KV_HEADS = 2;       // key/value heads, each shared by 7 query heads
+const int KV_SIZE = KV_HEADS * HEAD;
 const int VOCAB = 151936;
 
 // A grid of numbers. Memory is one long line, so the grid is stored row after row:
@@ -176,6 +179,84 @@ Tensor feed_forward(const Tensor& x, const Weights& w, const std::string& prefix
     return matmul(up, w.at(prefix + "down_proj.weight"));        // [len, 4864] -> [len, 896]
 }
 
+// Matrix multiply plus a learned bias.
+Tensor project(const Tensor& x, const Weights& w, const std::string& name) {
+    Tensor out = matmul(x, w.at(name + ".weight"));  // [len, 896] -> [len, output]
+    const Tensor& bias = w.at(name + ".bias");
+    for (int64_t t = 0; t < out.rows; t++)
+        for (int64_t i = 0; i < out.cols; i++) out.data[t * out.cols + i] += bias.data[i];
+    return out;
+}
+
+// RoPE: turn each pair of numbers by an angle that grows with the token's position.
+// Changes x in place. Row t is the token at position first_position + t.
+void rotate(Tensor& x, int first_position) {
+    const int PAIRS = HEAD / 2;
+    for (int64_t t = 0; t < x.rows; t++) {
+        float cos[PAIRS], sin[PAIRS];  // the same for every head of this token
+        for (int i = 0; i < PAIRS; i++) {
+            float speed = 1 / std::pow(1'000'000.0f, 2.0f * i / HEAD);  // 1e6 is rope_theta
+            float angle = (first_position + t) * speed;
+            cos[i] = std::cos(angle);
+            sin[i] = std::sin(angle);
+        }
+        for (int64_t h = 0; h < x.cols / HEAD; h++) {
+            float* head = &x.data[t * x.cols + h * HEAD];
+            for (int i = 0; i < PAIRS; i++) {  // pair i is (head[i], head[i + 32])
+                float a = head[i], b = head[i + PAIRS];
+                head[i] = a * cos[i] - b * sin[i];
+                head[i + PAIRS] = b * cos[i] + a * sin[i];
+            }
+        }
+    }
+}
+
+// Turn scores into percentages that add up to 1.
+void softmax(std::vector<float>& scores) {
+    float largest = *std::max_element(scores.begin(), scores.end());
+    float sum = 0;
+    for (float& s : scores) sum += s = std::exp(s - largest);  // subtracting keeps exp from overflowing
+    for (float& s : scores) s /= sum;
+}
+
+Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, int first_position) {
+    Tensor q = project(x, w, prefix + "q_proj");  // [len, 896] -> [len, 14 * 64]
+    Tensor k = project(x, w, prefix + "k_proj");  // [len, 896] -> [len, 2 * 64]
+    Tensor v = project(x, w, prefix + "v_proj");  // [len, 896] -> [len, 2 * 64]
+    rotate(q, first_position);
+    rotate(k, first_position);
+
+    // Head h of token t is the 64 numbers at row t, starting at column h * 64.
+    Tensor blend{x.rows, HIDDEN, std::vector<float>(x.rows * HIDDEN)};  // [len, 14 * 64], all zeros
+    for (int64_t t = 0; t < x.rows; t++)
+        for (int h = 0; h < HEADS; h++) {
+            int shared = h / (HEADS / KV_HEADS);  // heads 0-6 use key/value head 0, heads 7-13 use 1
+            const float* query = &q.data[t * q.cols + h * HEAD];
+            float* result = &blend.data[t * blend.cols + h * HEAD];
+
+            std::vector<float> percent(t + 1);  // only tokens 0..t, so the future is never seen
+            for (int64_t j = 0; j <= t; j++)
+                percent[j] = dot(query, &k.data[j * k.cols + shared * HEAD], HEAD) / 8;  // 8 = sqrt(64)
+            softmax(percent);
+            for (int64_t j = 0; j <= t; j++) {
+                const float* value = &v.data[j * v.cols + shared * HEAD];
+                for (int i = 0; i < HEAD; i++) result[i] += percent[j] * value[i];
+            }
+        }
+    return matmul(blend, w.at(prefix + "o_proj.weight"));  // [len, 896] -> [len, 896], mixes the heads
+}
+
+void add(Tensor& x, const Tensor& change) {
+    for (size_t i = 0; i < x.data.size(); i++) x.data[i] += change.data[i];
+}
+
+// One full layer. Each part's result is added to x, not swapped in for it.
+void run_layer(Tensor& x, const Weights& w, int n, int first_position) {
+    const std::string layer = "model.layers." + std::to_string(n) + ".";
+    add(x, attention(rms_norm(x, w.at(layer + "input_layernorm.weight")), w, layer + "self_attn.", first_position));
+    add(x, feed_forward(rms_norm(x, w.at(layer + "post_attention_layernorm.weight")), w, layer + "mlp."));
+}
+
 // Where Hugging Face saved the model, at the same pinned revision as prototype.py.
 std::string model_path() {
     const char* home = std::getenv("HOME");
@@ -284,9 +365,13 @@ void check_layer() {
     compare("embedding", x);
     Tensor normed = rms_norm(x, w.at(layer + "input_layernorm.weight"));  // [len, 896]
     compare("norm", normed);
-    // Attention isn't written yet, so give feed-forward the input Python gave its own.
+    compare("attention", attention(normed, w, layer + "self_attn.", 0));
+    // Give feed-forward the input Python gave its own, so this tests only feed-forward.
     Tensor ff_in = load_expected("feed_forward_in", x.rows, x.cols);  // [len, 896]
     compare("feed_forward", feed_forward(ff_in, w, layer + "mlp."));
+    // The whole layer, using only our own numbers from token IDs to output.
+    run_layer(x, w, 0, 0);
+    compare("layer_0", x);
 }
 
 int main(int argc, char** argv) {
