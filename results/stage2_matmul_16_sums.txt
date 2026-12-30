@@ -1,0 +1,9 @@
+# ./engine matmul   (Apple M3 CPU, -O2, 2026-12-30)
+39 tokens, weights [4864, 896] = 17 MB, one thread, median of 5 runs
+  1 sum:      99.2 ms
+  16 sums:     9.7 ms, 10.3x faster
+  largest difference between the two: 4.5e-08
+4 tokens, weights [151936, 896] = 545 MB, one thread, median of 5 runs
+  1 sum:     324.0 ms
+  16 sums:    38.9 ms, 8.3x faster
+  largest difference between the two: 5.1e-07

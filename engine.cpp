@@ -105,31 +105,41 @@ Weights load_weights(const std::string& path) {
     return w;
 }
 
+// Multiply two lists of numbers in pairs and add up the results.
+// One running sum would make every addition wait for the one before it. 16 separate sums don't
+// depend on each other, so the chip can work on them together, 4 numbers per instruction.
+float dot(const float* a, const float* b, int64_t n) {
+    const int SUMS = 16;
+    float sums[SUMS] = {};
+    int64_t i = 0;
+    for (; i + SUMS <= n; i += SUMS)
+        for (int j = 0; j < SUMS; j++) sums[j] += a[i + j] * b[i + j];
+    float total = 0;
+    for (int j = 0; j < SUMS; j++) total += sums[j];
+    for (; i < n; i++) total += a[i] * b[i];  // what is left when n doesn't divide by 16
+    return total;
+}
+
 // x @ w.T: every token's numbers times every row of weights. Weights are stored [output, input].
 // x is [len, input], w is [output, input], the result is [len, output].
 Tensor matmul(const Tensor& x, const Tensor& w) {
     if (x.cols != w.cols) throw std::runtime_error("matmul: sizes do not line up");
     Tensor out{x.rows, w.rows, std::vector<float>(x.rows * w.rows)};
-    for (int64_t t = 0; t < x.rows; t++) {
-        const float* token = &x.data[t * x.cols];
-        for (int64_t o = 0; o < w.rows; o++) {
-            const float* row = &w.data[o * w.cols];
-            float sum = 0;
-            for (int64_t i = 0; i < w.cols; i++) sum += token[i] * row[i];  // both read straight along memory
-            out.data[t * out.cols + o] = sum;
-        }
-    }
+    for (int64_t t = 0; t < x.rows; t++)
+        for (int64_t o = 0; o < w.rows; o++)
+            out.data[t * out.cols + o] = dot(&x.data[t * x.cols], &w.data[o * w.cols], w.cols);
     return out;
 }
 
-// The same multiplications with the two inner loops swapped, so it walks down the columns of w and
-// jumps w.cols numbers every time. Only here to measure what that costs.
-Tensor matmul_by_column(const Tensor& x, const Tensor& w) {
+// The same with one running sum. Only here to measure what the 16 sums gain.
+Tensor matmul_simple(const Tensor& x, const Tensor& w) {
     Tensor out{x.rows, w.rows, std::vector<float>(x.rows * w.rows)};
     for (int64_t t = 0; t < x.rows; t++)
-        for (int64_t i = 0; i < w.cols; i++)
-            for (int64_t o = 0; o < w.rows; o++)
-                out.data[t * out.cols + o] += x.data[t * x.cols + i] * w.data[o * w.cols + i];
+        for (int64_t o = 0; o < w.rows; o++) {
+            float sum = 0;
+            for (int64_t i = 0; i < w.cols; i++) sum += x.data[t * x.cols + i] * w.data[o * w.cols + i];
+            out.data[t * out.cols + o] = sum;
+        }
     return out;
 }
 
@@ -177,16 +187,16 @@ double median_ms(int runs, F work) {
 }
 
 void time_matmul_on(const Tensor& x, const Tensor& w) {
-    Tensor out, out_by_column;
+    Tensor out, out_simple;
     const int runs = 5;
-    double along_rows = median_ms(runs, [&] { out = matmul(x, w); });  // [len, output]
-    double down_columns = median_ms(runs, [&] { out_by_column = matmul_by_column(x, w); });
+    double simple = median_ms(runs, [&] { out_simple = matmul_simple(x, w); });  // [len, output]
+    double fast = median_ms(runs, [&] { out = matmul(x, w); });
 
     float gap = 0;
-    for (size_t i = 0; i < out.data.size(); i++) gap = std::max(gap, std::abs(out.data[i] - out_by_column.data[i]));
+    for (size_t i = 0; i < out.data.size(); i++) gap = std::max(gap, std::abs(out.data[i] - out_simple.data[i]));
     std::printf("%lld tokens, weights [%lld, %lld] = %.0f MB, one thread, median of %d runs\n", (long long)x.rows,
                 (long long)w.rows, (long long)w.cols, w.data.size() * 4 / 1e6, runs);
-    std::printf("  along rows:   %7.1f ms\n  down columns: %7.1f ms\n", along_rows, down_columns);
+    std::printf("  1 sum:   %7.1f ms\n  16 sums: %7.1f ms, %.1fx faster\n", simple, fast, simple / fast);
     std::printf("  largest difference between the two: %.1e\n", gap);
 }
 
