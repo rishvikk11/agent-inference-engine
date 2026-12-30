@@ -5,6 +5,8 @@
 // Step 2, time matrix multiply:             ./engine matmul
 // Step 3, check the pieces of one layer:    ./engine layer   (after: prototype.py export)
 //         check all 24 layers and scores:   ./engine model
+// Step 4, write full answers and check them: ./engine generate
+//         time them:                         ./engine benchmark
 
 #include <algorithm>
 #include <chrono>
@@ -15,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,6 +30,8 @@ const int HEADS = 14;         // query heads
 const int KV_HEADS = 2;       // key/value heads, each shared by 7 query heads
 const int KV_SIZE = KV_HEADS * HEAD;
 const int VOCAB = 151936;
+const int MAX_NEW_TOKENS = 64;
+const int END_TOKENS[] = {151645, 151643};  // <|im_end|> and <|endoftext|>
 
 // A grid of numbers. Memory is one long line, so the grid is stored row after row:
 // row r, column c is at data[r * cols + c].
@@ -36,6 +41,16 @@ struct Tensor {
 };
 
 using Weights = std::map<std::string, Tensor>;
+
+// The KV cache of one layer: a row of 2 x 64 numbers per token, for the keys and for the values.
+struct LayerCache {
+    Tensor k{0, KV_SIZE, {}}, v{0, KV_SIZE, {}};  // [tokens so far, 128] each
+};
+
+// The KV cache of one agent.
+struct Cache {
+    LayerCache layers[LAYERS];
+};
 
 // The file stores bfloat16: the top 2 bytes of a 4-byte float. Put them back on top, zeros below.
 float bf16_to_float(uint16_t half) {
@@ -226,12 +241,22 @@ void softmax(std::vector<float>& scores) {
     for (float& s : scores) s /= sum;
 }
 
-Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, int first_position) {
+// Memory is one long line, row after row, so new rows simply go on the end.
+void append(Tensor& saved, const Tensor& rows) {
+    saved.data.insert(saved.data.end(), rows.data.begin(), rows.data.end());
+    saved.rows += rows.rows;  // [cached, 128] -> [cached + len, 128]
+}
+
+// x holds only the new tokens. Everything before them is already in the cache.
+Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, LayerCache& cache) {
+    int first_position = int(cache.k.rows);  // if 39 tokens are cached, the next one is at position 39
     Tensor q = project(x, w, prefix + "q_proj");  // [len, 896] -> [len, 14 * 64]
-    Tensor k = project(x, w, prefix + "k_proj");  // [len, 896] -> [len, 2 * 64]
-    Tensor v = project(x, w, prefix + "v_proj");  // [len, 896] -> [len, 2 * 64]
+    Tensor new_k = project(x, w, prefix + "k_proj");  // [len, 896] -> [len, 2 * 64]
     rotate(q, first_position);
-    rotate(k, first_position);
+    rotate(new_k, first_position);
+    append(cache.k, new_k);  // saved already rotated, so a key never changes again
+    append(cache.v, project(x, w, prefix + "v_proj"));  // [len, 896] -> [len, 2 * 64]
+    const Tensor &k = cache.k, &v = cache.v;  // [total, 2 * 64]: the cached tokens, then the new ones
 
     // Head h of token t is the 64 numbers at row t, starting at column h * 64.
     Tensor blend{x.rows, HIDDEN, std::vector<float>(x.rows * HIDDEN)};  // [len, 14 * 64], all zeros
@@ -241,11 +266,12 @@ Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, i
             const float* query = &q.data[t * q.cols + h * HEAD];
             float* result = &blend.data[t * blend.cols + h * HEAD];
 
-            std::vector<float> percent(t + 1);  // only tokens 0..t, so the future is never seen
-            for (int64_t j = 0; j <= t; j++)
+            int64_t position = first_position + t;
+            std::vector<float> percent(position + 1);  // only tokens 0..position, never the future
+            for (int64_t j = 0; j <= position; j++)
                 percent[j] = dot(query, &k.data[j * k.cols + shared * HEAD], HEAD) / 8;  // 8 = sqrt(64)
             softmax(percent);
-            for (int64_t j = 0; j <= t; j++) {
+            for (int64_t j = 0; j <= position; j++) {
                 const float* value = &v.data[j * v.cols + shared * HEAD];
                 for (int i = 0; i < HEAD; i++) result[i] += percent[j] * value[i];
             }
@@ -258,9 +284,9 @@ void add(Tensor& x, const Tensor& change) {
 }
 
 // One full layer. Each part's result is added to x, not swapped in for it.
-void run_layer(Tensor& x, const Weights& w, int n, int first_position) {
+void run_layer(Tensor& x, const Weights& w, int n, Cache& cache) {
     const std::string layer = "model.layers." + std::to_string(n) + ".";
-    add(x, attention(rms_norm(x, w.at(layer + "input_layernorm.weight")), w, layer + "self_attn.", first_position));
+    add(x, attention(rms_norm(x, w.at(layer + "input_layernorm.weight")), w, layer + "self_attn.", cache.layers[n]));
     add(x, feed_forward(rms_norm(x, w.at(layer + "post_attention_layernorm.weight")), w, layer + "mlp."));
 }
 
@@ -270,10 +296,11 @@ Tensor score(const Tensor& x, const Weights& w) {
     return matmul(rms_norm(x, w.at("model.norm.weight")), w.at("model.embed_tokens.weight"));
 }
 
-// Token IDs in, scores for the token that comes after the last one out: [1, 151936].
-Tensor run_model(const std::vector<int>& ids, const Weights& w, int first_position) {
+// New token IDs in, scores for the token that comes after the last one out: [1, 151936].
+// Their keys and values are added to the cache.
+Tensor run_model(const std::vector<int>& ids, const Weights& w, Cache& cache) {
     Tensor x = embed(ids, w.at("model.embed_tokens.weight"));  // [len, 896]
-    for (int n = 0; n < LAYERS; n++) run_layer(x, w, n, first_position);
+    for (int n = 0; n < LAYERS; n++) run_layer(x, w, n, cache);
     return score(take_rows(x, x.rows - 1, 1), w);  // [len, 896] -> [1, 896] -> [1, 151936]
 }
 
@@ -281,6 +308,33 @@ Tensor run_model(const std::vector<int>& ids, const Weights& w, int first_positi
 int best(const Tensor& scores, int64_t row) {
     auto start = scores.data.begin() + row * scores.cols;
     return int(std::max_element(start, start + scores.cols) - start);
+}
+
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Greedy generation. With the cache, each step runs only the newest token. Without it, each step
+// starts from an empty cache and runs the whole sequence again.
+std::vector<int> generate(const std::vector<int>& prompt, const Weights& w, bool use_cache,
+                          std::vector<double>* step_ms = nullptr) {
+    Cache cache;
+    std::vector<int> sequence = prompt, to_run = prompt, output;
+    while (int(output.size()) < MAX_NEW_TOKENS) {
+        double start = now_ms();
+        int next = best(run_model(to_run, w, cache), 0);
+        if (step_ms) step_ms->push_back(now_ms() - start);
+        output.push_back(next);
+        sequence.push_back(next);
+        if (next == END_TOKENS[0] || next == END_TOKENS[1]) break;
+        if (use_cache) {
+            to_run = {next};
+        } else {
+            cache = Cache{};
+            to_run = sequence;
+        }
+    }
+    return output;
 }
 
 // Where Hugging Face saved the model, at the same pinned revision as prototype.py.
@@ -352,12 +406,23 @@ Tensor load_expected(const std::string& name, int64_t rows, int64_t cols) {
     return t;
 }
 
-std::vector<int> load_ids() {
-    std::ifstream file("expected/ids.txt");
-    std::vector<int> ids;
-    for (int id; file >> id;) ids.push_back(id);
-    if (ids.empty()) throw std::runtime_error("expected/ids.txt is missing; run prototype.py export");
-    return ids;
+struct Answer {
+    std::vector<int> prompt, output;
+};
+
+std::vector<Answer> load_answers() {
+    std::ifstream file("expected/answers.txt");
+    auto read_ids = [](const std::string& line) {
+        std::istringstream numbers(line);
+        std::vector<int> ids;
+        for (int id; numbers >> id;) ids.push_back(id);
+        return ids;
+    };
+    std::vector<Answer> answers;
+    for (std::string prompt, output; std::getline(file, prompt) && std::getline(file, output);)
+        answers.push_back({read_ids(prompt), read_ids(output)});
+    if (answers.empty()) throw std::runtime_error("expected/answers.txt is missing; run prototype.py export");
+    return answers;
 }
 
 // Each token is judged against its own largest value, because sizes differ a lot between tokens.
@@ -379,27 +444,30 @@ void compare(const std::string& name, const Tensor& ours) {
 
 void check_layer() {
     Weights w = load_weights(model_path());
-    std::vector<int> ids = load_ids();
+    std::vector<int> ids = load_answers()[0].prompt;
     const std::string layer = "model.layers.0.";
     Tensor x = embed(ids, w.at("model.embed_tokens.weight"));  // [len, 896]
     compare("embedding", x);
     Tensor normed = rms_norm(x, w.at(layer + "input_layernorm.weight"));  // [len, 896]
     compare("norm", normed);
-    compare("attention", attention(normed, w, layer + "self_attn.", 0));
+    LayerCache empty;
+    compare("attention", attention(normed, w, layer + "self_attn.", empty));
     // Give feed-forward the input Python gave its own, so this tests only feed-forward.
     Tensor ff_in = load_expected("feed_forward_in", x.rows, x.cols);  // [len, 896]
     compare("feed_forward", feed_forward(ff_in, w, layer + "mlp."));
     // The whole layer, using only our own numbers from token IDs to output.
-    run_layer(x, w, 0, 0);
+    Cache cache;
+    run_layer(x, w, 0, cache);
     compare("layer_0", x);
 }
 
 void check_model() {
     Weights w = load_weights(model_path());
-    std::vector<int> ids = load_ids();
+    std::vector<int> ids = load_answers()[0].prompt;
+    Cache cache;
     Tensor x = embed(ids, w.at("model.embed_tokens.weight"));  // [len, 896]
     for (int n = 0; n < LAYERS; n++) {
-        run_layer(x, w, n, 0);
+        run_layer(x, w, n, cache);
         compare("layer_" + std::to_string(n), x);
     }
     Tensor scores = score(x, w);  // [len, 151936]
@@ -410,9 +478,55 @@ void check_model() {
     for (int64_t t = 0; t < scores.rows; t++) same += best(scores, t) == best(python, t);
     std::printf("same top token as Python after %d of %lld prompt tokens\n", same, (long long)scores.rows);
 
-    int next = best(run_model(ids, w, 0), 0);
+    Cache fresh;
+    int next = best(run_model(ids, w, fresh), 0);
     std::printf("next token: %d, Python: %d\n", next, best(python, python.rows - 1));
     if (same != scores.rows || next != best(python, python.rows - 1)) throw std::runtime_error("top tokens differ");
+}
+
+void check_generate() {
+    Weights w = load_weights(model_path());
+    for (const Answer& answer : load_answers()) {
+        bool with_cache = generate(answer.prompt, w, true) == answer.output;
+
+        // Cache off. Tokens never see the future, so one pass from an empty cache over the prompt
+        // plus the expected answer shows what every step would have picked.
+        std::vector<int> all = answer.prompt;
+        all.insert(all.end(), answer.output.begin(), answer.output.end() - 1);
+        Cache cache;
+        Tensor x = embed(all, w.at("model.embed_tokens.weight"));  // [prompt + output - 1, 896]
+        for (int n = 0; n < LAYERS; n++) run_layer(x, w, n, cache);
+        Tensor scores = score(take_rows(x, answer.prompt.size() - 1, answer.output.size()), w);  // [output, 151936]
+        bool cache_off = true;
+        for (size_t i = 0; i < answer.output.size(); i++) cache_off &= best(scores, i) == answer.output[i];
+
+        std::printf("%3zu prompt tokens, %2zu new: with cache match=%s, cache off match=%s\n", answer.prompt.size(),
+                    answer.output.size(), with_cache ? "yes" : "NO", cache_off ? "yes" : "NO");
+        std::fflush(stdout);
+        if (!with_cache || !cache_off) throw std::runtime_error("tokens differ from reference.json");
+    }
+}
+
+void benchmark() {
+    Weights w = load_weights(model_path());
+    std::vector<Answer> answers = load_answers();
+    const int runs = 3;
+    auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    for (const Answer& answer : {answers[0], answers[3]}) {  // the short and the long prompt
+        std::vector<double> total, first, later;
+        for (int r = 0; r < runs; r++) {
+            std::vector<double> steps;
+            if (generate(answer.prompt, w, true, &steps) != answer.output) throw std::runtime_error("wrong tokens");
+            double sum = 0;
+            for (double ms : steps) sum += ms;
+            total.push_back(sum);
+            first.push_back(steps[0]);
+            later.insert(later.end(), steps.begin() + 1, steps.end());
+        }
+        std::printf("%3zu prompt tokens, %zu new, with cache, one thread, median of %d runs: "
+                    "total %.2f s, first step %.0f ms, later steps %.1f ms\n", answer.prompt.size(),
+                    answer.output.size(), runs, median(total) / 1000, median(first), median(later));
+    }
 }
 
 int main(int argc, char** argv) {
@@ -422,7 +536,12 @@ int main(int argc, char** argv) {
         else if (command == "matmul") time_matmul();
         else if (command == "layer") check_layer();
         else if (command == "model") check_model();
-        else { std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model]\n"); return 1; }
+        else if (command == "generate") check_generate();
+        else if (command == "benchmark") benchmark();
+        else {
+            std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n");
+            return 1;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
