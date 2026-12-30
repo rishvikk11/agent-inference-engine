@@ -2,7 +2,10 @@
 //
 // Build: c++ -std=c++17 -O2 -Wall -Wextra engine.cpp -o engine
 // Step 1, load the weights and print a few: ./engine weights
+// Step 2, time matrix multiply:             ./engine matmul
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -102,6 +105,34 @@ Weights load_weights(const std::string& path) {
     return w;
 }
 
+// x @ w.T: every token's numbers times every row of weights. Weights are stored [output, input].
+// x is [len, input], w is [output, input], the result is [len, output].
+Tensor matmul(const Tensor& x, const Tensor& w) {
+    if (x.cols != w.cols) throw std::runtime_error("matmul: sizes do not line up");
+    Tensor out{x.rows, w.rows, std::vector<float>(x.rows * w.rows)};
+    for (int64_t t = 0; t < x.rows; t++) {
+        const float* token = &x.data[t * x.cols];
+        for (int64_t o = 0; o < w.rows; o++) {
+            const float* row = &w.data[o * w.cols];
+            float sum = 0;
+            for (int64_t i = 0; i < w.cols; i++) sum += token[i] * row[i];  // both read straight along memory
+            out.data[t * out.cols + o] = sum;
+        }
+    }
+    return out;
+}
+
+// The same multiplications with the two inner loops swapped, so it walks down the columns of w and
+// jumps w.cols numbers every time. Only here to measure what that costs.
+Tensor matmul_by_column(const Tensor& x, const Tensor& w) {
+    Tensor out{x.rows, w.rows, std::vector<float>(x.rows * w.rows)};
+    for (int64_t t = 0; t < x.rows; t++)
+        for (int64_t i = 0; i < w.cols; i++)
+            for (int64_t o = 0; o < w.rows; o++)
+                out.data[t * out.cols + o] += x.data[t * x.cols + i] * w.data[o * w.cols + i];
+    return out;
+}
+
 // Where Hugging Face saved the model, at the same pinned revision as prototype.py.
 std::string model_path() {
     const char* home = std::getenv("HOME");
@@ -127,11 +158,52 @@ void show_weights() {
     show("model.layers.23.mlp.down_proj.weight", 895);
 }
 
+// Rows first..first+count-1 of a tensor, copied into a new one.
+Tensor take_rows(const Tensor& t, int64_t first, int64_t count) {
+    auto start = t.data.begin() + first * t.cols;
+    return {count, t.cols, std::vector<float>(start, start + count * t.cols)};
+}
+
+template <typename F>
+double median_ms(int runs, F work) {
+    std::vector<double> ms;
+    for (int i = 0; i < runs; i++) {
+        auto start = std::chrono::steady_clock::now();
+        work();
+        ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    std::sort(ms.begin(), ms.end());
+    return ms[runs / 2];
+}
+
+void time_matmul_on(const Tensor& x, const Tensor& w) {
+    Tensor out, out_by_column;
+    const int runs = 5;
+    double along_rows = median_ms(runs, [&] { out = matmul(x, w); });  // [len, output]
+    double down_columns = median_ms(runs, [&] { out_by_column = matmul_by_column(x, w); });
+
+    float gap = 0;
+    for (size_t i = 0; i < out.data.size(); i++) gap = std::max(gap, std::abs(out.data[i] - out_by_column.data[i]));
+    std::printf("%lld tokens, weights [%lld, %lld] = %.0f MB, one thread, median of %d runs\n", (long long)x.rows,
+                (long long)w.rows, (long long)w.cols, w.data.size() * 4 / 1e6, runs);
+    std::printf("  along rows:   %7.1f ms\n  down columns: %7.1f ms\n", along_rows, down_columns);
+    std::printf("  largest difference between the two: %.1e\n", gap);
+}
+
+void time_matmul() {
+    Weights weights = load_weights(model_path());
+    const Tensor& embedding = weights.at("model.embed_tokens.weight");
+    // Real numbers as input: rows of the embedding table.
+    time_matmul_on(take_rows(embedding, 2610, 39), weights.at("model.layers.0.mlp.up_proj.weight"));
+    time_matmul_on(take_rows(embedding, 2610, 4), embedding);  // the final scoring step uses this size
+}
+
 int main(int argc, char** argv) {
     std::string command = argc == 2 ? argv[1] : "";
     try {
         if (command == "weights") show_weights();
-        else { std::fprintf(stderr, "usage: ./engine weights\n"); return 1; }
+        else if (command == "matmul") time_matmul();
+        else { std::fprintf(stderr, "usage: ./engine [weights | matmul]\n"); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;
