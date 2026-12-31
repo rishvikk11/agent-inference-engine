@@ -1,0 +1,5 @@
+# ./engine gpu_attend at commit 526f63a   (Kaggle notebook, Tesla T4, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+Tesla T4, median of 5 runs, copies not included
+   0 cached, 337 new: CPU, one thread   64.802 ms, GPU   4.757 ms,  13.6x faster, worst token off by 2.0e-05
+ 336 cached,   1 new: CPU, one thread    0.381 ms, GPU   0.068 ms,   5.6x faster, worst token off by 2.5e-06
+3999 cached,   1 new: CPU, one thread    5.563 ms, GPU   0.546 ms,  10.2x faster, worst token off by 5.0e-06
