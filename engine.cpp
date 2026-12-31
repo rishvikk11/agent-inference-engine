@@ -590,7 +590,9 @@ void gpu_add_bias(float* x, const float* bias, int len, int cols);
 void gpu_gate(float* up, const float* gate, int count);
 void gpu_norm(float* out, const float* x, const float* weight, int len);
 void gpu_rotate(float* x, const float* speeds, int len, int heads, int first_position);
-void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position);
+void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position);  // picks one of:
+void gpu_attend_simple(float* blend, const float* q, const float* k, const float* v, int len, int first_position);
+void gpu_attend_tiled(float* blend, const float* q, const float* k, const float* v, int len, int first_position);
 
 float* upload(const Tensor& t) {
     float* gpu = gpu_alloc(t.data.size());
@@ -643,37 +645,50 @@ void check_gpu_matmul() {
 void check_gpu_attend() {
     Weights w = load_weights(model_path());
     const int runs = 5;
-    std::printf("%s, median of %d runs, copies not included\n", gpu_name().c_str(), runs);
+    std::printf("%s, GPU: median of %d runs, copies not included. CPU: one thread, one run\n", gpu_name().c_str(), runs);
+    // Layer 0's real queries, keys and values, for 4,000 rows of the embedding table.
+    const int most = 4000;
+    Tensor x = rms_norm(take_rows(w.at("model.embed_tokens.weight"), 2610, most),  // [4000, 896]
+                        w.at("model.layers.0.input_layernorm.weight"));
+    Tensor all_q = project(x, w, "model.layers.0.self_attn.q_proj");  // [4000, 896]
+    Tensor all_k = project(x, w, "model.layers.0.self_attn.k_proj");  // [4000, 128]
+    Tensor all_v = project(x, w, "model.layers.0.self_attn.v_proj");  // [4000, 128]
+    rotate(all_q, 0);
+    rotate(all_k, 0);
+    float *gpu_k = upload(all_k), *gpu_v = upload(all_v);
+
     struct Case { int cached, len; };
-    for (Case c : {Case{0, 337}, Case{336, 1}, Case{3999, 1}}) {
-        // Layer 0's real queries, keys and values, for rows of the embedding table.
-        int total = c.cached + c.len;
-        Tensor x = rms_norm(take_rows(w.at("model.embed_tokens.weight"), 2610, total),  // [total, 896]
-                            w.at("model.layers.0.input_layernorm.weight"));
-        Tensor q = project(take_rows(x, c.cached, c.len), w, "model.layers.0.self_attn.q_proj");  // [len, 896]
-        Tensor k = project(x, w, "model.layers.0.self_attn.k_proj");  // [total, 128]
-        Tensor v = project(x, w, "model.layers.0.self_attn.v_proj");  // [total, 128]
-        rotate(q, c.cached);
-        rotate(k, 0);
+    // One new token; prompts from short to agent-sized; and 50 tokens of tool output on a held cache.
+    for (Case c : {Case{336, 1}, Case{3999, 1}, Case{0, 8}, Case{0, 39}, Case{0, 337}, Case{0, 4000}, Case{3950, 50}}) {
+        Tensor q = take_rows(all_q, c.cached, c.len);  // [len, 896]
+        Tensor k = take_rows(all_k, 0, c.cached + c.len), v = take_rows(all_v, 0, c.cached + c.len);  // [total, 128]
+        double start = now_ms();
+        Tensor cpu = attend(q, k, v, c.cached);  // [len, 896]
+        double cpu_ms = now_ms() - start;
+        std::printf("%4d cached, %4d new: CPU %9.3f ms\n", c.cached, c.len, cpu_ms);
 
-        Tensor cpu, gpu{c.len, HIDDEN, std::vector<float>(c.len * HIDDEN)};  // [len, 896]
-        double cpu_ms = median_ms(runs, [&] { cpu = attend(q, k, v, c.cached); });
-        float *gpu_q = upload(q), *gpu_k = upload(k), *gpu_v = upload(v), *gpu_out = gpu_alloc(gpu.data.size());
-        auto work = [&] {
-            gpu_attend(gpu_out, gpu_q, gpu_k, gpu_v, c.len, c.cached);
-            gpu_wait();
+        Tensor gpu{c.len, HIDDEN, std::vector<float>(cpu.data.size())};
+        float *gpu_q = upload(q), *gpu_out = gpu_alloc(gpu.data.size());
+        auto test = [&](const char* name, auto attend_on_gpu) {
+            auto work = [&] {
+                attend_on_gpu(gpu_out, gpu_q, gpu_k, gpu_v, c.len, c.cached);
+                gpu_wait();
+            };
+            work();  // warm up, not timed
+            double ms = median_ms(runs, work);
+            gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
+            float worst = worst_gap(gpu, cpu);
+            std::printf("  GPU, %-6s %9.3f ms, %6.1fx the CPU, worst token off by %.1e\n", name, ms, cpu_ms / ms, worst);
+            std::fflush(stdout);
+            if (worst > 1e-4f) throw std::runtime_error("GPU attention does not match the CPU");
         };
-        work();  // warm up, not timed
-        double gpu_ms = median_ms(runs, work);
-        gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
-        for (float* address : {gpu_q, gpu_k, gpu_v, gpu_out}) gpu_free(address);
-
-        float worst = worst_gap(gpu, cpu);
-        std::printf("%4d cached, %3d new: CPU, one thread %8.3f ms, GPU %7.3f ms, %5.1fx faster, worst token off by %.1e\n",
-                    c.cached, c.len, cpu_ms, gpu_ms, cpu_ms / gpu_ms, worst);
-        std::fflush(stdout);
-        if (worst > 1e-4f) throw std::runtime_error("GPU attention does not match the CPU");
+        test("simple", gpu_attend_simple);
+        test("tiled", gpu_attend_tiled);
+        gpu_free(gpu_q);
+        gpu_free(gpu_out);
     }
+    gpu_free(gpu_k);
+    gpu_free(gpu_v);
 }
 
 // One layer's weights in GPU memory. The multiply weights are flipped to [input, output].

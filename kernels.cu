@@ -204,6 +204,7 @@ const int MAX_TOKENS = 12000;  // `percent` below must fit in the 48 KB of share
 // q is [len, 14 * 64] for the new tokens. k and v are [total, 2 * 64]: the cached tokens, then the
 // new ones. blend is [len, 14 * 64].
 //
+// The simple version, best for one or a few new tokens.
 // One block per token and head, with 64 threads that work together. They split the job twice:
 // by token while scoring (thread 0 takes tokens 0, 64, 128, ...), then by result number while
 // blending (thread 0 makes number 0 of the 64).
@@ -246,15 +247,125 @@ __global__ void attend_kernel(float* blend, const float* q, const float* k, cons
     blend[(t * HEADS + h) * HEAD + me] = result / total;
 }
 
-void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position) {
+void gpu_attend_simple(float* blend, const float* q, const float* k, const float* v, int len, int first_position) {
     int total = first_position + len;
     if (total > MAX_TOKENS) {
-        std::fprintf(stderr, "gpu_attend: %d tokens is over the limit of %d\n", total, MAX_TOKENS);
+        std::fprintf(stderr, "gpu_attend_simple: %d tokens is over the limit of %d\n", total, MAX_TOKENS);
         std::exit(1);
     }
     // The third number in <<< >>> is the size of `percent` in bytes.
     attend_kernel<<<len * HEADS, HEAD, total * sizeof(float)>>>(blend, q, k, v, first_position);
-    check(cudaGetLastError(), "gpu_attend");
+    check(cudaGetLastError(), "gpu_attend_simple");
+}
+
+// The tiled version, for many new tokens. One block answers 32 tokens' queries for one head, so
+// each key and value it fetches is used 32 times. The threads stand in the same 8 x 16 grid as in
+// the tiled multiply.
+//
+// The scores for all keys don't fit in shared memory, so it takes 32 keys at a time and keeps a
+// running answer: the largest score so far, and the total and blend so far. When a new largest
+// score turns up, what we have so far is shrunk to match it.
+const int KEYS = 32;    // keys taken at a time
+const int PADDED = 33;  // rows of 33 instead of 32: see below
+
+__global__ void attend_tiled_kernel(float* blend, const float* q, const float* k, const float* v, int len,
+                                    int first_position) {
+    // Shared memory has 32 banks, and each can serve one number at a time. With rows of 32, a whole
+    // column would sit in one bank and threads would queue for it. The spare number spreads it out.
+    __shared__ float queries[HEAD * PADDED];  // [number, token]
+    __shared__ float piece[HEAD * PADDED];    // keys as [number, key], later values as [key, number]
+    __shared__ float shares[KEYS * PADDED];   // [key, token]: first scores, then e^(score - largest)
+    int me = threadIdx.x;
+    int row = me / COLS, col = me % COLS;     // my tokens: row + 8a. My keys: col + 16b
+    int h = blockIdx.x % HEADS;               // which query head
+    int shared = h / (HEADS / KV_HEADS);      // heads 0-6 use key/value head 0, heads 7-13 use 1
+    int first_t = blockIdx.x / HEADS * TILE_TOKENS;  // this block's first new token
+    int total = first_position + len;
+    int end = min(first_position + first_t + TILE_TOKENS, total);  // no token here sees keys past this
+
+    for (int i = me; i < TILE_TOKENS * HEAD; i += TILE_THREADS) {
+        int token = i / HEAD, number = i % HEAD, t = first_t + token;
+        queries[number * PADDED + token] = t < len ? q[(t * HEADS + h) * HEAD + number] : 0;
+    }
+    float largest[4], sum[4] = {}, result[4][4] = {};  // for my 4 tokens; result also for 4 of the 64 numbers
+    for (int a = 0; a < 4; a++) largest[a] = -INFINITY;
+
+    for (int first_j = 0; first_j < end; first_j += KEYS) {
+        // 1. Fetch the next keys.
+        for (int i = me; i < KEYS * HEAD; i += TILE_THREADS) {
+            int key = i / HEAD, number = i % HEAD, j = first_j + key;
+            piece[number * PADDED + key] = j < total ? k[j * KV_SIZE + shared * HEAD + number] : 0;
+        }
+        __syncthreads();
+
+        // 2. Score my 4 tokens against my 2 keys. The future gets minus infinity, so its share is 0.
+        float score[4][2] = {};
+        for (int i = 0; i < HEAD; i++) {
+            float qs[4], ks[2];
+            for (int a = 0; a < 4; a++) qs[a] = queries[i * PADDED + row + a * ROWS];
+            for (int b = 0; b < 2; b++) ks[b] = piece[i * PADDED + col + b * COLS];
+            for (int a = 0; a < 4; a++)
+                for (int b = 0; b < 2; b++) score[a][b] += qs[a] * ks[b];
+        }
+        for (int a = 0; a < 4; a++)
+            for (int b = 0; b < 2; b++) {
+                int token = row + a * ROWS, key = col + b * COLS;
+                bool future = first_j + key > first_position + first_t + token;
+                score[a][b] = future ? -INFINITY : score[a][b] / 8;  // 8 = sqrt(64)
+                shares[key * PADDED + token] = score[a][b];
+            }
+        __syncthreads();
+
+        // 3. Find the new largest score of my tokens, and shrink the answer so far to match it.
+        for (int a = 0; a < 4; a++) {
+            float newest = largest[a];
+            for (int j = 0; j < KEYS; j++) newest = fmaxf(newest, shares[j * PADDED + row + a * ROWS]);
+            float shrink = expf(largest[a] - newest);  // 1 if nothing changed
+            sum[a] *= shrink;
+            for (int b = 0; b < 4; b++) result[a][b] *= shrink;
+            largest[a] = newest;
+        }
+        // The keys are finished with, so fetch the values into the same space.
+        for (int i = me; i < KEYS * HEAD; i += TILE_THREADS) {
+            int j = first_j + i / HEAD;
+            piece[i] = j < total ? v[j * KV_SIZE + shared * HEAD + i % HEAD] : 0;
+        }
+        __syncthreads();
+
+        // 4. Turn my scores into shares.
+        for (int a = 0; a < 4; a++)
+            for (int b = 0; b < 2; b++)
+                shares[(col + b * COLS) * PADDED + row + a * ROWS] = expf(score[a][b] - largest[a]);
+        __syncthreads();
+
+        // 5. Add this piece to the running total and blend.
+        for (int j = 0; j < KEYS; j++) {
+            float share[4], value[4];
+            for (int a = 0; a < 4; a++) sum[a] += share[a] = shares[j * PADDED + row + a * ROWS];
+            for (int b = 0; b < 4; b++) value[b] = piece[j * HEAD + col + b * COLS];
+            for (int a = 0; a < 4; a++)
+                for (int b = 0; b < 4; b++) result[a][b] += share[a] * value[b];
+        }
+        __syncthreads();  // everyone is done with this piece
+    }
+    for (int a = 0; a < 4; a++) {
+        int t = first_t + row + a * ROWS;
+        if (t >= len) continue;
+        for (int b = 0; b < 4; b++) blend[(t * HEADS + h) * HEAD + col + b * COLS] = result[a][b] / sum[a];
+    }
+}
+
+void gpu_attend_tiled(float* blend, const float* q, const float* k, const float* v, int len, int first_position) {
+    int blocks = (len + TILE_TOKENS - 1) / TILE_TOKENS * HEADS;
+    attend_tiled_kernel<<<blocks, TILE_THREADS>>>(blend, q, k, v, len, first_position);
+    check(cudaGetLastError(), "gpu_attend_tiled");
+}
+
+const int ATTEND_TILED_FROM = 8;  // new tokens; below this, most of a block's work would be wasted
+
+void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position) {
+    if (len < ATTEND_TILED_FROM) gpu_attend_simple(blend, q, k, v, len, first_position);
+    else gpu_attend_tiled(blend, q, k, v, len, first_position);
 }
 
 // RoPE, one thread per pair of numbers. x is [len, heads * 64]; row t is the token at position
