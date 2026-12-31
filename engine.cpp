@@ -11,6 +11,7 @@
 // Stage 3 moves the math to the GPU, using kernels.cu. On a machine with an NVIDIA GPU:
 // Build: nvcc -O2 -arch=sm_75 -DGPU engine.cpp kernels.cu -o engine
 // Step 2, matrix multiply on the GPU:        ./engine gpu_matmul
+// Step 3, the middle of attention on the GPU: ./engine gpu_attend
 
 #include <algorithm>
 #include <chrono>
@@ -251,20 +252,12 @@ void append(Tensor& saved, const Tensor& rows) {
     saved.rows += rows.rows;  // [cached, 128] -> [cached + len, 128]
 }
 
-// x holds only the new tokens. Everything before them is already in the cache.
-Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, LayerCache& cache) {
-    int first_position = int(cache.k.rows);  // if 39 tokens are cached, the next one is at position 39
-    Tensor q = project(x, w, prefix + "q_proj");  // [len, 896] -> [len, 14 * 64]
-    Tensor new_k = project(x, w, prefix + "k_proj");  // [len, 896] -> [len, 2 * 64]
-    rotate(q, first_position);
-    rotate(new_k, first_position);
-    append(cache.k, new_k);  // saved already rotated, so a key never changes again
-    append(cache.v, project(x, w, prefix + "v_proj"));  // [len, 896] -> [len, 2 * 64]
-    const Tensor &k = cache.k, &v = cache.v;  // [total, 2 * 64]: the cached tokens, then the new ones
-
+// Score each query against the keys, softmax, and blend the values. q is [len, 14 * 64] for the new
+// tokens. k and v are [total, 2 * 64]: the cached tokens, then the new ones. Returns [len, 14 * 64].
+Tensor attend(const Tensor& q, const Tensor& k, const Tensor& v, int first_position) {
     // Head h of token t is the 64 numbers at row t, starting at column h * 64.
-    Tensor blend{x.rows, HIDDEN, std::vector<float>(x.rows * HIDDEN)};  // [len, 14 * 64], all zeros
-    for (int64_t t = 0; t < x.rows; t++)
+    Tensor blend{q.rows, HIDDEN, std::vector<float>(q.rows * HIDDEN)};  // [len, 14 * 64], all zeros
+    for (int64_t t = 0; t < q.rows; t++)
         for (int h = 0; h < HEADS; h++) {
             int shared = h / (HEADS / KV_HEADS);  // heads 0-6 use key/value head 0, heads 7-13 use 1
             const float* query = &q.data[t * q.cols + h * HEAD];
@@ -280,6 +273,19 @@ Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, L
                 for (int i = 0; i < HEAD; i++) result[i] += percent[j] * value[i];
             }
         }
+    return blend;
+}
+
+// x holds only the new tokens. Everything before them is already in the cache.
+Tensor attention(const Tensor& x, const Weights& w, const std::string& prefix, LayerCache& cache) {
+    int first_position = int(cache.k.rows);  // if 39 tokens are cached, the next one is at position 39
+    Tensor q = project(x, w, prefix + "q_proj");  // [len, 896] -> [len, 14 * 64]
+    Tensor new_k = project(x, w, prefix + "k_proj");  // [len, 896] -> [len, 2 * 64]
+    rotate(q, first_position);
+    rotate(new_k, first_position);
+    append(cache.k, new_k);  // saved already rotated, so a key never changes again
+    append(cache.v, project(x, w, prefix + "v_proj"));  // [len, 896] -> [len, 2 * 64]
+    Tensor blend = attend(q, cache.k, cache.v, first_position);  // [len, 14 * 64]
     return matmul(blend, w.at(prefix + "o_proj.weight"));  // [len, 896] -> [len, 896], mixes the heads
 }
 
@@ -549,6 +555,7 @@ void gpu_wait();
 std::string gpu_name();
 void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output);
 void gpu_matmul_by_row(float* out, const float* x, const float* w, int len, int input, int output);
+void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position);
 
 float* upload(const Tensor& t) {
     float* gpu = gpu_alloc(t.data.size());
@@ -598,6 +605,42 @@ void check_gpu_matmul() {
     gpu_free(gpu_w);
     gpu_free(gpu_w_flipped);
 }
+
+void check_gpu_attend() {
+    Weights w = load_weights(model_path());
+    const int runs = 5;
+    std::printf("%s, median of %d runs, copies not included\n", gpu_name().c_str(), runs);
+    struct Case { int cached, len; };
+    for (Case c : {Case{0, 337}, Case{336, 1}, Case{3999, 1}}) {
+        // Layer 0's real queries, keys and values, for rows of the embedding table.
+        int total = c.cached + c.len;
+        Tensor x = rms_norm(take_rows(w.at("model.embed_tokens.weight"), 2610, total),  // [total, 896]
+                            w.at("model.layers.0.input_layernorm.weight"));
+        Tensor q = project(take_rows(x, c.cached, c.len), w, "model.layers.0.self_attn.q_proj");  // [len, 896]
+        Tensor k = project(x, w, "model.layers.0.self_attn.k_proj");  // [total, 128]
+        Tensor v = project(x, w, "model.layers.0.self_attn.v_proj");  // [total, 128]
+        rotate(q, c.cached);
+        rotate(k, 0);
+
+        Tensor cpu, gpu{c.len, HIDDEN, std::vector<float>(c.len * HIDDEN)};  // [len, 896]
+        double cpu_ms = median_ms(runs, [&] { cpu = attend(q, k, v, c.cached); });
+        float *gpu_q = upload(q), *gpu_k = upload(k), *gpu_v = upload(v), *gpu_out = gpu_alloc(gpu.data.size());
+        auto work = [&] {
+            gpu_attend(gpu_out, gpu_q, gpu_k, gpu_v, c.len, c.cached);
+            gpu_wait();
+        };
+        work();  // warm up, not timed
+        double gpu_ms = median_ms(runs, work);
+        gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
+        for (float* address : {gpu_q, gpu_k, gpu_v, gpu_out}) gpu_free(address);
+
+        float worst = worst_gap(gpu, cpu);
+        std::printf("%4d cached, %3d new: CPU, one thread %8.3f ms, GPU %7.3f ms, %5.1fx faster, worst token off by %.1e\n",
+                    c.cached, c.len, cpu_ms, gpu_ms, cpu_ms / gpu_ms, worst);
+        std::fflush(stdout);
+        if (worst > 1e-4f) throw std::runtime_error("GPU attention does not match the CPU");
+    }
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -611,10 +654,11 @@ int main(int argc, char** argv) {
         else if (command == "benchmark") benchmark();
 #ifdef GPU
         else if (command == "gpu_matmul") check_gpu_matmul();
+        else if (command == "gpu_attend") check_gpu_attend();
 #endif
         else {
             std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n"
-                                 "built with -DGPU, also: [gpu_matmul]\n");
+                                 "built with -DGPU, also: [gpu_matmul | gpu_attend]\n");
             return 1;
         }
     } catch (const std::exception& e) {

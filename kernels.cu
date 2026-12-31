@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -98,4 +99,68 @@ __global__ void matmul_by_row_kernel(float* out, const float* x, const float* w,
 void gpu_matmul_by_row(float* out, const float* x, const float* w, int len, int input, int output) {
     matmul_by_row_kernel<<<blocks_for(len * output), THREADS>>>(out, x, w, len, input, output);
     check(cudaGetLastError(), "gpu_matmul_by_row");
+}
+
+// ---- Attention: score each query against the keys, softmax, and blend the values.
+
+const int HEAD = 64;      // numbers per head, the same as in engine.cpp
+const int HEADS = 14;     // query heads
+const int KV_HEADS = 2;   // key/value heads, each shared by 7 query heads
+const int KV_SIZE = KV_HEADS * HEAD;
+const int MAX_TOKENS = 12000;  // `percent` below must fit in the 48 KB of shared memory a block can use
+
+// q is [len, 14 * 64] for the new tokens. k and v are [total, 2 * 64]: the cached tokens, then the
+// new ones. blend is [len, 14 * 64].
+//
+// One block per token and head, with 64 threads that work together. They split the job twice:
+// by token while scoring (thread 0 takes tokens 0, 64, 128, ...), then by result number while
+// blending (thread 0 makes number 0 of the 64).
+__global__ void attend_kernel(float* blend, const float* q, const float* k, const float* v, int first_position) {
+    // __shared__ memory is a small, fast scratchpad that every thread in the block can use.
+    extern __shared__ float percent[];  // one per token this query can see; sized at launch
+    __shared__ float everyone[HEAD];    // one slot per thread, for combining their results
+    int me = threadIdx.x;
+    int t = blockIdx.x / HEADS;         // which new token
+    int h = blockIdx.x % HEADS;         // which query head
+    int shared = h / (HEADS / KV_HEADS);  // heads 0-6 use key/value head 0, heads 7-13 use 1
+    int position = first_position + t;  // look at tokens 0..position, never the future
+    const float* query = q + (t * HEADS + h) * HEAD;
+
+    // 1. Score my share of the tokens, and remember the largest score I saw.
+    float largest = -INFINITY;
+    for (int j = me; j <= position; j += HEAD) {
+        const float* key = k + j * KV_SIZE + shared * HEAD;
+        float score = 0;
+        for (int i = 0; i < HEAD; i++) score += query[i] * key[i];
+        percent[j] = score / 8;  // 8 = sqrt(64)
+        largest = fmaxf(largest, percent[j]);
+    }
+    everyone[me] = largest;
+    __syncthreads();  // wait until every thread has written its slot
+    for (int i = 0; i < HEAD; i++) largest = fmaxf(largest, everyone[i]);
+    __syncthreads();  // wait until every thread has read the slots, because they are reused below
+
+    // 2. Softmax: exponentials of my share, then the total over everyone's.
+    float sum = 0;
+    for (int j = me; j <= position; j += HEAD) sum += percent[j] = expf(percent[j] - largest);
+    everyone[me] = sum;
+    __syncthreads();  // after this, every percent[j] and every slot is ready
+    float total = 0;
+    for (int i = 0; i < HEAD; i++) total += everyone[i];
+
+    // 3. Blend: I make one of the 64 result numbers, from every token's value.
+    float result = 0;
+    for (int j = 0; j <= position; j++) result += percent[j] * v[j * KV_SIZE + shared * HEAD + me];
+    blend[(t * HEADS + h) * HEAD + me] = result / total;
+}
+
+void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position) {
+    int total = first_position + len;
+    if (total > MAX_TOKENS) {
+        std::fprintf(stderr, "gpu_attend: %d tokens is over the limit of %d\n", total, MAX_TOKENS);
+        std::exit(1);
+    }
+    // The third number in <<< >>> is the size of `percent` in bytes.
+    attend_kernel<<<len * HEADS, HEAD, total * sizeof(float)>>>(blend, q, k, v, first_position);
+    check(cudaGetLastError(), "gpu_attend");
 }
