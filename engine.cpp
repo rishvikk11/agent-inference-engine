@@ -1,4 +1,4 @@
-// Stage 2: the same model as prototype.py, in C++ on the CPU, with no PyTorch.
+// The same model as prototype.py, in C++ with no PyTorch. Stage 2 runs it on the CPU.
 //
 // Build: c++ -std=c++17 -O2 -Wall -Wextra engine.cpp -o engine
 // Step 1, load the weights and print a few: ./engine weights
@@ -7,6 +7,10 @@
 //         check all 24 layers and scores:   ./engine model
 // Step 4, write full answers and check them: ./engine generate
 //         time them:                         ./engine benchmark
+//
+// Stage 3 moves the math to the GPU, using kernels.cu. On a machine with an NVIDIA GPU:
+// Build: nvcc -O2 -arch=sm_75 -DGPU engine.cpp kernels.cu -o engine
+// Step 2, matrix multiply on the GPU:        ./engine gpu_matmul
 
 #include <algorithm>
 #include <chrono>
@@ -339,9 +343,10 @@ std::vector<int> generate(const std::vector<int>& prompt, const Weights& w, bool
 
 // Where Hugging Face saved the model, at the same pinned revision as prototype.py.
 std::string model_path() {
-    const char* home = std::getenv("HOME");
-    return std::string(home ? home : ".") +
-           "/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/"
+    const char *home = std::getenv("HOME"), *hf_home = std::getenv("HF_HOME");
+    std::string folder = hf_home ? hf_home : std::string(home ? home : ".") + "/.cache/huggingface";
+    return folder +
+           "/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/"
            "7ae557604adf67be50417f59c2c2f167def9a775/model.safetensors";
 }
 
@@ -425,19 +430,24 @@ std::vector<Answer> load_answers() {
     return answers;
 }
 
-// Each token is judged against its own largest value, because sizes differ a lot between tokens.
-void compare(const std::string& name, const Tensor& ours) {
-    Tensor theirs = load_expected(name, ours.rows, ours.cols);
+// The largest difference, with each token judged against its own largest value, because sizes
+// differ a lot between tokens.
+float worst_gap(const Tensor& ours, const Tensor& theirs) {
     float worst = 0;
     for (int64_t t = 0; t < ours.rows; t++) {
         float gap = 0, largest = 0;
         for (int64_t i = t * ours.cols; i < (t + 1) * ours.cols; i++) {
-            if (!std::isfinite(ours.data[i])) throw std::runtime_error(name + " has a number that is not finite");
+            if (!std::isfinite(ours.data[i])) throw std::runtime_error("found a number that is not finite");
             gap = std::max(gap, std::abs(ours.data[i] - theirs.data[i]));
             largest = std::max(largest, std::abs(theirs.data[i]));
         }
         worst = std::max(worst, gap / largest);
     }
+    return worst;
+}
+
+void compare(const std::string& name, const Tensor& ours) {
+    float worst = worst_gap(ours, load_expected(name, ours.rows, ours.cols));
     std::printf("%-16s worst token is off by %.1e of its largest value\n", name.c_str(), worst);
     if (worst > 1e-4f) throw std::runtime_error(name + " does not match");
 }
@@ -529,6 +539,54 @@ void benchmark() {
     }
 }
 
+#ifdef GPU
+// Defined in kernels.cu. Every float* here except the `cpu` ones is an address in GPU memory.
+float* gpu_alloc(size_t count);
+void gpu_free(float* address);
+void gpu_upload(float* gpu, const float* cpu, size_t count);
+void gpu_download(float* cpu, const float* gpu, size_t count);
+void gpu_wait();
+std::string gpu_name();
+void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output);
+
+float* upload(const Tensor& t) {
+    float* gpu = gpu_alloc(t.data.size());
+    gpu_upload(gpu, t.data.data(), t.data.size());
+    return gpu;
+}
+
+void check_gpu_matmul() {
+    Weights weights = load_weights(model_path());
+    const Tensor& w = weights.at("model.layers.0.mlp.up_proj.weight");  // [4864, 896]
+    float* gpu_w = upload(w);  // once; the copy is not part of the timing
+    const int runs = 5;
+    std::printf("%s, weights [%lld, %lld], median of %d runs, copies not included\n", gpu_name().c_str(),
+                (long long)w.rows, (long long)w.cols, runs);
+    for (int len : {39, 1}) {  // reading a prompt, and one step of generating with the KV cache
+        Tensor x = take_rows(weights.at("model.embed_tokens.weight"), 2610, len);  // [len, 896]
+        Tensor cpu, gpu{len, w.rows, std::vector<float>(len * w.rows)};            // [len, 4864]
+        double cpu_ms = median_ms(runs, [&] { cpu = matmul(x, w); });
+
+        float *gpu_x = upload(x), *gpu_out = gpu_alloc(gpu.data.size());
+        gpu_matmul(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows);  // warm up, not timed
+        gpu_wait();
+        double gpu_ms = median_ms(runs, [&] {
+            gpu_matmul(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows);
+            gpu_wait();
+        });
+        gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
+        gpu_free(gpu_x);
+        gpu_free(gpu_out);
+
+        float worst = worst_gap(gpu, cpu);
+        std::printf("%2d tokens: CPU, one thread %7.2f ms, GPU %6.3f ms, %.1fx faster, worst token off by %.1e\n",
+                    len, cpu_ms, gpu_ms, cpu_ms / gpu_ms, worst);
+        if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
+    }
+    gpu_free(gpu_w);
+}
+#endif
+
 int main(int argc, char** argv) {
     std::string command = argc == 2 ? argv[1] : "";
     try {
@@ -538,8 +596,12 @@ int main(int argc, char** argv) {
         else if (command == "model") check_model();
         else if (command == "generate") check_generate();
         else if (command == "benchmark") benchmark();
+#ifdef GPU
+        else if (command == "gpu_matmul") check_gpu_matmul();
+#endif
         else {
-            std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n");
+            std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n"
+                                 "built with -DGPU, also: [gpu_matmul]\n");
             return 1;
         }
     } catch (const std::exception& e) {
