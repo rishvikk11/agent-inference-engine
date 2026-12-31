@@ -548,6 +548,7 @@ void gpu_download(float* cpu, const float* gpu, size_t count);
 void gpu_wait();
 std::string gpu_name();
 void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output);
+void gpu_matmul_by_row(float* out, const float* x, const float* w, int len, int input, int output);
 
 float* upload(const Tensor& t) {
     float* gpu = gpu_alloc(t.data.size());
@@ -555,10 +556,18 @@ float* upload(const Tensor& t) {
     return gpu;
 }
 
+// Swap rows and columns: [output, input] -> [input, output]. The GPU wants its weights this way.
+Tensor flip(const Tensor& t) {
+    Tensor out{t.cols, t.rows, std::vector<float>(t.data.size())};
+    for (int64_t r = 0; r < t.rows; r++)
+        for (int64_t c = 0; c < t.cols; c++) out.data[c * t.rows + r] = t.data[r * t.cols + c];
+    return out;
+}
+
 void check_gpu_matmul() {
     Weights weights = load_weights(model_path());
     const Tensor& w = weights.at("model.layers.0.mlp.up_proj.weight");  // [4864, 896]
-    float* gpu_w = upload(w);  // once; the copy is not part of the timing
+    float *gpu_w = upload(w), *gpu_w_flipped = upload(flip(w));  // once; copies are not timed
     const int runs = 5;
     std::printf("%s, weights [%lld, %lld], median of %d runs, copies not included\n", gpu_name().c_str(),
                 (long long)w.rows, (long long)w.cols, runs);
@@ -566,24 +575,28 @@ void check_gpu_matmul() {
         Tensor x = take_rows(weights.at("model.embed_tokens.weight"), 2610, len);  // [len, 896]
         Tensor cpu, gpu{len, w.rows, std::vector<float>(len * w.rows)};            // [len, 4864]
         double cpu_ms = median_ms(runs, [&] { cpu = matmul(x, w); });
+        std::printf("%2d tokens: CPU, one thread %8.3f ms\n", len, cpu_ms);
 
         float *gpu_x = upload(x), *gpu_out = gpu_alloc(gpu.data.size());
-        gpu_matmul(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows);  // warm up, not timed
-        gpu_wait();
-        double gpu_ms = median_ms(runs, [&] {
-            gpu_matmul(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows);
-            gpu_wait();
-        });
-        gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
+        auto test = [&](const char* name, auto multiply) {
+            auto work = [&] {
+                multiply();
+                gpu_wait();
+            };
+            work();  // warm up, not timed
+            double ms = median_ms(runs, work);
+            gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
+            float worst = worst_gap(gpu, cpu);
+            std::printf("  GPU, %-16s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", name, ms, cpu_ms / ms, worst);
+            if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
+        };
+        test("weights by row", [&] { gpu_matmul_by_row(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
+        test("weights flipped", [&] { gpu_matmul(gpu_out, gpu_x, gpu_w_flipped, len, w.cols, w.rows); });
         gpu_free(gpu_x);
         gpu_free(gpu_out);
-
-        float worst = worst_gap(gpu, cpu);
-        std::printf("%2d tokens: CPU, one thread %7.2f ms, GPU %6.3f ms, %.1fx faster, worst token off by %.1e\n",
-                    len, cpu_ms, gpu_ms, cpu_ms / gpu_ms, worst);
-        if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
     }
     gpu_free(gpu_w);
+    gpu_free(gpu_w_flipped);
 }
 #endif
 

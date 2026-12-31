@@ -61,20 +61,41 @@ void gpu_add(float* x, const float* change, int count) {
     check(cudaGetLastError(), "gpu_add");
 }
 
-// x @ w.T: x is [len, input], w is [output, input], out is [len, output].
+// Matrix multiply. x is [len, input], out is [len, output].
 // One thread per output number. The loops over tokens and outputs became threads; only the loop
 // over the inputs is left.
+//
+// The weights are stored flipped, as [input, output]. 32 threads (a warp) run in step, and memory
+// arrives in pieces of 8 floats. At each k, neighbouring threads want outputs o, o+1, o+2, ... so
+// those numbers have to be neighbours in memory for every piece to be fully used.
 __global__ void matmul_kernel(float* out, const float* x, const float* w, int len, int input, int output) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len * output) return;
     int t = i / output;  // my token: a row of x
-    int o = i % output;  // my output: a row of w
+    int o = i % output;  // my output: a column of w
     float sum = 0;
-    for (int k = 0; k < input; k++) sum += x[t * input + k] * w[o * input + k];
+    for (int k = 0; k < input; k++) sum += x[t * input + k] * w[k * output + o];
     out[i] = sum;
 }
 
 void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output) {
     matmul_kernel<<<blocks_for(len * output), THREADS>>>(out, x, w, len, input, output);
     check(cudaGetLastError(), "gpu_matmul");
+}
+
+// The same with weights as the file stores them, [output, input]. Neighbouring threads read
+// `input` numbers apart. Only here to measure what that costs.
+__global__ void matmul_by_row_kernel(float* out, const float* x, const float* w, int len, int input, int output) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= len * output) return;
+    int t = i / output;
+    int o = i % output;
+    float sum = 0;
+    for (int k = 0; k < input; k++) sum += x[t * input + k] * w[o * input + k];
+    out[i] = sum;
+}
+
+void gpu_matmul_by_row(float* out, const float* x, const float* w, int len, int input, int output) {
+    matmul_by_row_kernel<<<blocks_for(len * output), THREADS>>>(out, x, w, len, input, output);
+    check(cudaGetLastError(), "gpu_matmul_by_row");
 }
