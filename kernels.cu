@@ -37,6 +37,14 @@ uint16_t* gpu_alloc_half(size_t count) {
 
 const __half* as_half(const uint16_t* address) { return reinterpret_cast<const __half*>(address); }
 
+// Copy a list of block numbers to the GPU.
+int* gpu_upload_list(const int* cpu, size_t count) {
+    int* address;
+    check(cudaMalloc(&address, count * sizeof(int)), "gpu_upload_list");
+    check(cudaMemcpy(address, cpu, count * sizeof(int), cudaMemcpyHostToDevice), "gpu_upload_list");
+    return address;
+}
+
 void gpu_free(void* address) { check(cudaFree(address), "gpu_free"); }
 
 void gpu_upload(float* gpu, const float* cpu, size_t count) {
@@ -241,16 +249,43 @@ void gpu_norm(float* out, const float* x, const float* weight, int len) {
     check(cudaGetLastError(), "gpu_norm");
 }
 
-// ---- Attention: score each query against the keys, softmax, and blend the values.
-
-const int HEAD = 64;      // numbers per head, the same as in engine.cpp
+const int LAYERS = 24;    // these are the same as in engine.cpp
+const int HEAD = 64;      // numbers per head
 const int HEADS = 14;     // query heads
 const int KV_HEADS = 2;   // key/value heads, each shared by 7 query heads
 const int KV_SIZE = KV_HEADS * HEAD;
+
+// ---- The KV cache, in blocks of 16 tokens that can be anywhere in the cache memory.
+
+const int BLOCK_TOKENS = 16;
+const size_t BLOCK_NUMBERS = size_t(BLOCK_TOKENS) * LAYERS * 2 * KV_SIZE;
+
+// Where a token's 128 numbers are: the same rule as cache_row in engine.cpp. `cache` already points at
+// one layer's keys (or values) in block 0, and they are in the same place inside every block.
+// __device__ means that kernels can call this.
+__device__ size_t token_row(const int* blocks, int token) {
+    return blocks[token / BLOCK_TOKENS] * BLOCK_NUMBERS + token % BLOCK_TOKENS * KV_SIZE;
+}
+
+// Save new keys (or values) as 2-byte numbers. rows is [len, 128]; its first row is the token at
+// first_position.
+__global__ void save_rows_kernel(__half* cache, const float* rows, const int* blocks, int count, int first_position) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) cache[token_row(blocks, first_position + i / KV_SIZE) + i % KV_SIZE] = __float2half(rows[i]);
+}
+
+void gpu_save_rows(uint16_t* cache, const float* rows, const int* blocks, int len, int first_position) {
+    int count = len * KV_SIZE;
+    save_rows_kernel<<<blocks_for(count), THREADS>>>(reinterpret_cast<__half*>(cache), rows, blocks, count, first_position);
+    check(cudaGetLastError(), "gpu_save_rows");
+}
+
+// ---- Attention: score each query against the keys, softmax, and blend the values.
+
 const int MAX_TOKENS = 12000;  // `percent` below must fit in the 48 KB of shared memory a block can use
 
-// q is [len, 14 * 64] for the new tokens. k and v are [total, 2 * 64]: the cached tokens, then the
-// new ones. blend is [len, 14 * 64].
+// q is [len, 14 * 64] for the new tokens. k and v are one layer's keys and values in the cache memory,
+// where `blocks` says which block holds which tokens. blend is [len, 14 * 64].
 //
 // The simple version, best for one or a few new tokens.
 // One block per token and head, with 256 threads that work together. They split the job twice:
@@ -259,7 +294,8 @@ const int MAX_TOKENS = 12000;  // `percent` below must fit in the 48 KB of share
 const int ATTEND_THREADS = 256;
 const int BLEND_HELPERS = ATTEND_THREADS / HEAD;
 
-__global__ void attend_kernel(float* blend, const float* q, const __half* k, const __half* v, int first_position) {
+__global__ void attend_kernel(float* blend, const float* q, const __half* k, const __half* v,
+                              const int* blocks, int first_position) {
     // __shared__ memory is a small, fast scratchpad that every thread in the block can use.
     extern __shared__ float percent[];  // one per token this query can see; sized at launch
     __shared__ float everyone[ATTEND_THREADS];  // one slot per thread, for combining their results
@@ -273,7 +309,7 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     // 1. Score my share of the tokens, and remember the largest score I saw.
     float largest = -INFINITY;
     for (int j = me; j <= position; j += ATTEND_THREADS) {
-        const __half* key = k + j * KV_SIZE + shared * HEAD;
+        const __half* key = k + token_row(blocks, j) + shared * HEAD;
         float score = 0;
         for (int i = 0; i < HEAD; i++) score += query[i] * __half2float(key[i]);
         percent[j] = score / 8;  // 8 = sqrt(64)
@@ -297,7 +333,7 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     int number = me % HEAD, helper = me / HEAD;
     float result = 0;
     for (int j = helper; j <= position; j += BLEND_HELPERS)
-        result += percent[j] * __half2float(v[j * KV_SIZE + shared * HEAD + number]);
+        result += percent[j] * __half2float(v[token_row(blocks, j) + shared * HEAD + number]);
     everyone[me] = result;
     __syncthreads();  // wait until every helper has written its part
     if (helper == 0) {
@@ -306,14 +342,16 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     }
 }
 
-void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position) {
+void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
+                int len, int first_position) {
     int total = first_position + len;
     if (total > MAX_TOKENS) {
         std::fprintf(stderr, "gpu_attend_simple: %d tokens is over the limit of %d\n", total, MAX_TOKENS);
         std::exit(1);
     }
     // The third number in <<< >>> is the size of `percent` in bytes.
-    attend_kernel<<<len * HEADS, ATTEND_THREADS, total * sizeof(float)>>>(blend, q, as_half(k), as_half(v), first_position);
+    attend_kernel<<<len * HEADS, ATTEND_THREADS, total * sizeof(float)>>>(blend, q, as_half(k), as_half(v), blocks,
+                                                                    first_position);
     check(cudaGetLastError(), "gpu_attend_simple");
 }
 
@@ -327,8 +365,8 @@ void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const ui
 const int KEYS = 32;    // keys taken at a time
 const int PADDED = 33;  // rows of 33 instead of 32: see below
 
-__global__ void attend_tiled_kernel(float* blend, const float* q, const __half* k, const __half* v, int len,
-                                    int first_position) {
+__global__ void attend_tiled_kernel(float* blend, const float* q, const __half* k, const __half* v,
+                                    const int* blocks, int len, int first_position) {
     // Shared memory has 32 banks, and each can serve one number at a time. With rows of 32, a whole
     // column would sit in one bank and threads would queue for it. The spare number spreads it out.
     __shared__ float queries[HEAD * PADDED];  // [number, token]
@@ -353,7 +391,7 @@ __global__ void attend_tiled_kernel(float* blend, const float* q, const __half* 
         // 1. Fetch the next keys.
         for (int i = me; i < KEYS * HEAD; i += TILE_THREADS) {
             int key = i / HEAD, number = i % HEAD, j = first_j + key;
-            piece[number * PADDED + key] = j < total ? __half2float(k[j * KV_SIZE + shared * HEAD + number]) : 0;
+            piece[number * PADDED + key] = j < total ? __half2float(k[token_row(blocks, j) + shared * HEAD + number]) : 0;
         }
         __syncthreads();
 
@@ -387,7 +425,7 @@ __global__ void attend_tiled_kernel(float* blend, const float* q, const __half* 
         // The keys are finished with, so fetch the values into the same space.
         for (int i = me; i < KEYS * HEAD; i += TILE_THREADS) {
             int j = first_j + i / HEAD;
-            piece[i] = j < total ? __half2float(v[j * KV_SIZE + shared * HEAD + i % HEAD]) : 0;
+            piece[i] = j < total ? __half2float(v[token_row(blocks, j) + shared * HEAD + i % HEAD]) : 0;
         }
         __syncthreads();
 
@@ -414,17 +452,19 @@ __global__ void attend_tiled_kernel(float* blend, const float* q, const __half* 
     }
 }
 
-void gpu_attend_tiled(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position) {
-    int blocks = (len + TILE_TOKENS - 1) / TILE_TOKENS * HEADS;
-    attend_tiled_kernel<<<blocks, TILE_THREADS>>>(blend, q, as_half(k), as_half(v), len, first_position);
+void gpu_attend_tiled(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
+                int len, int first_position) {
+    int tiles = (len + TILE_TOKENS - 1) / TILE_TOKENS * HEADS;
+    attend_tiled_kernel<<<tiles, TILE_THREADS>>>(blend, q, as_half(k), as_half(v), blocks, len, first_position);
     check(cudaGetLastError(), "gpu_attend_tiled");
 }
 
 const int ATTEND_TILED_FROM = 8;  // new tokens; below this, most of a block's work would be wasted
 
-void gpu_attend(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position) {
-    if (len < ATTEND_TILED_FROM) gpu_attend_simple(blend, q, k, v, len, first_position);
-    else gpu_attend_tiled(blend, q, k, v, len, first_position);
+void gpu_attend(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
+                int len, int first_position) {
+    if (len < ATTEND_TILED_FROM) gpu_attend_simple(blend, q, k, v, blocks, len, first_position);
+    else gpu_attend_tiled(blend, q, k, v, blocks, len, first_position);
 }
 
 // RoPE, one thread per pair of numbers. x is [len, heads * 64]; row t is the token at position

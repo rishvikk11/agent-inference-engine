@@ -56,7 +56,7 @@ Qwen2.5-0.5B-Instruct: 24 layers, hidden size 896, 14 attention heads, 2 key/val
 ## Environment
 
 - Development is on a Mac, with no CUDA. Stages 1 and 2 run there.
-- Stage 3 onward needs an NVIDIA T4. Stage 3 uses a free Kaggle notebook (T4 x2, first GPU only). Stages 4 and 5 use Colab, paid with compute units.
+- Stage 3 onward needs an NVIDIA T4. Stages 3 and 4 use a free Kaggle notebook (T4 x2, first GPU only). Stage 5 uses Colab, paid with compute units.
 - Claude can't reach those machines: code goes there through GitHub, and I paste the output back.
 - Label each result with the machine it came from. Everything in the main graph must come from Colab.
 - Never start a cloud machine or anything that costs money without asking me.

@@ -18,6 +18,7 @@
 //
 // Stage 4 shares the GPU between many agents.
 // Step 1, hand out blocks of cache memory:   ./engine blocks   (no GPU needed)
+// Step 2, the GPU reads and saves its cache through a list of blocks: the gpu_ commands above.
 
 #include <algorithm>
 #include <chrono>
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -753,6 +755,7 @@ void check_cache_rows() {
 // uint16_t* points at 2-byte numbers: the big weights and the KV cache. Everything else is float.
 float* gpu_alloc(size_t count);
 uint16_t* gpu_alloc_half(size_t count);
+int* gpu_upload_list(const int* cpu, size_t count);
 void gpu_free(void* address);
 void gpu_to_half(uint16_t* out, const float* x, int count);
 void gpu_to_float(float* out, const uint16_t* x, int count);
@@ -768,9 +771,13 @@ void gpu_add_bias(float* x, const float* bias, int len, int cols);
 void gpu_gate(float* up, const float* gate, int count);
 void gpu_norm(float* out, const float* x, const float* weight, int len);
 void gpu_rotate(float* x, const float* speeds, int len, int heads, int first_position);
-void gpu_attend(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position);  // picks one of:
-void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position);
-void gpu_attend_tiled(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position);
+void gpu_save_rows(uint16_t* cache, const float* rows, const int* blocks, int len, int first_position);
+void gpu_attend(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
+                int len, int first_position);  // picks one of:
+void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
+                int len, int first_position);
+void gpu_attend_tiled(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
+                int len, int first_position);
 
 float* upload(const Tensor& t) {
     float* gpu = gpu_alloc(t.data.size());
@@ -833,6 +840,41 @@ void check_gpu_matmul() {
     }
 }
 
+// The cache memory on the GPU, and the blocks of the one agent we run for now. The free list is
+// shuffled first, so the agent's blocks are out of order, as they will be once agents come and go.
+struct GpuCache {
+    BlockPool pool;
+    uint16_t* memory;         // [blocks, 24 layers, keys or values, 16 tokens, 128]
+    std::vector<int> blocks;  // the agent's list
+    int* gpu_blocks;          // a copy of it in GPU memory, for the kernels
+
+    explicit GpuCache(int tokens) : pool(2 * blocks_needed(tokens)) {
+        memory = gpu_alloc_half(pool.in_use.size() * BLOCK_NUMBERS);
+        std::shuffle(pool.free.begin(), pool.free.end(), std::mt19937(1));
+        must(pool.take(blocks_needed(tokens), blocks), "the agent fits");
+        gpu_blocks = gpu_upload_list(blocks.data(), blocks.size());
+    }
+
+    // One layer's keys (or values) in block 0. The kernels find the other blocks from here.
+    uint16_t* layer(int n, bool values) const { return memory + (n * 2 + values) * BLOCK_TOKENS * KV_SIZE; }
+
+    // Copy the agent's first `tokens` rows back to the CPU, finding them with the CPU's cache_row.
+    Tensor read_back(int n, bool values, int tokens) const {
+        size_t count = pool.in_use.size() * BLOCK_NUMBERS;
+        float* wide = gpu_alloc(count);
+        gpu_to_float(wide, memory, int(count));
+        std::vector<float> all(count);
+        gpu_download(all.data(), wide, count);
+        gpu_free(wide);
+        Tensor out{tokens, KV_SIZE, {}};  // [tokens, 128]
+        for (int t = 0; t < tokens; t++) {
+            auto row = all.begin() + cache_row(blocks, n, values, t);
+            out.data.insert(out.data.end(), row, row + KV_SIZE);
+        }
+        return out;
+    }
+};
+
 void check_gpu_attend() {
     Weights w = load_weights(model_path());
     const int runs = 5;
@@ -848,7 +890,15 @@ void check_gpu_attend() {
     rotate(all_k, 0);
     round_to_half(all_k);  // so the CPU works from the same 2-byte cache
     round_to_half(all_v);
-    uint16_t *gpu_k = upload_half(all_k), *gpu_v = upload_half(all_v);
+    GpuCache cache(most);
+    float *wide_k = upload(all_k), *wide_v = upload(all_v);
+    gpu_save_rows(cache.layer(0, false), wide_k, cache.gpu_blocks, most, 0);
+    gpu_save_rows(cache.layer(0, true), wide_v, cache.gpu_blocks, most, 0);
+    gpu_wait();
+    gpu_free(wide_k);
+    gpu_free(wide_v);
+    must(cache.read_back(0, false, most).data == all_k.data, "the keys are where cache_row says");
+    must(cache.read_back(0, true, most).data == all_v.data, "the values are where cache_row says");
 
     struct Case { int cached, len; };
     // One new token; prompts from short to agent-sized; and 50 tokens of tool output on a held cache.
@@ -864,7 +914,7 @@ void check_gpu_attend() {
         float *gpu_q = upload(q), *gpu_out = gpu_alloc(gpu.data.size());
         auto test = [&](const char* name, auto attend_on_gpu) {
             auto work = [&] {
-                attend_on_gpu(gpu_out, gpu_q, gpu_k, gpu_v, c.len, c.cached);
+                attend_on_gpu(gpu_out, gpu_q, cache.layer(0, false), cache.layer(0, true), cache.gpu_blocks, c.len, c.cached);
                 gpu_wait();
             };
             work();  // warm up, not timed
@@ -880,8 +930,6 @@ void check_gpu_attend() {
         gpu_free(gpu_q);
         gpu_free(gpu_out);
     }
-    gpu_free(gpu_k);
-    gpu_free(gpu_v);
 }
 
 // One layer's weights in GPU memory. The multiply weights are 2-byte, flipped to [input, output].
@@ -927,16 +975,11 @@ struct GpuScratch {
     }
 };
 
-// One layer's KV cache: room for a fixed number of tokens, filled from the front, 2 bytes per number.
-struct GpuLayerCache {
-    uint16_t *k, *v;  // [max tokens, 128] each
-};
-
 // The same steps as run_layer. x is [len, 896] in GPU memory and is updated in place.
-void gpu_run_layer(float* x, const GpuLayer& w, GpuLayerCache& cache, int len, int first_position, GpuScratch& s) {
-    // Attention. New keys and values are worked out in float, then saved as 2-byte numbers in the
-    // next free rows of the cache.
-    size_t next_row = size_t(first_position) * KV_SIZE;
+void gpu_run_layer(float* x, const GpuLayer& w, int n, const GpuCache& cache, int len, int first_position, GpuScratch& s) {
+    // Attention. New keys and values are worked out in float, then saved as 2-byte numbers in
+    // the agent's blocks.
+    uint16_t *keys = cache.layer(n, false), *values = cache.layer(n, true);
     gpu_norm(s.normed, x, w.input_norm, len);                 // [len, 896]
     gpu_matmul(s.q, s.normed, w.q, len, HIDDEN, HIDDEN);      // [len, 896] -> [len, 14 * 64]
     gpu_add_bias(s.q, w.q_bias, len, HIDDEN);
@@ -944,11 +987,11 @@ void gpu_run_layer(float* x, const GpuLayer& w, GpuLayerCache& cache, int len, i
     gpu_matmul(s.kv, s.normed, w.k, len, HIDDEN, KV_SIZE);    // [len, 896] -> [len, 2 * 64]
     gpu_add_bias(s.kv, w.k_bias, len, KV_SIZE);
     gpu_rotate(s.kv, s.speeds, len, KV_HEADS, first_position);
-    gpu_to_half(cache.k + next_row, s.kv, len * KV_SIZE);
+    gpu_save_rows(keys, s.kv, cache.gpu_blocks, len, first_position);
     gpu_matmul(s.kv, s.normed, w.v, len, HIDDEN, KV_SIZE);    // [len, 896] -> [len, 2 * 64]
     gpu_add_bias(s.kv, w.v_bias, len, KV_SIZE);
-    gpu_to_half(cache.v + next_row, s.kv, len * KV_SIZE);
-    gpu_attend(s.blend, s.q, cache.k, cache.v, len, first_position);  // [len, 14 * 64]
+    gpu_save_rows(values, s.kv, cache.gpu_blocks, len, first_position);
+    gpu_attend(s.blend, s.q, keys, values, cache.gpu_blocks, len, first_position);  // [len, 14 * 64]
     gpu_matmul(s.change, s.blend, w.o, len, HIDDEN, HIDDEN);  // [len, 896] -> [len, 896]
     gpu_add(x, s.change, len * HIDDEN);
 
@@ -966,23 +1009,20 @@ void check_gpu_layer() {
     const int runs = 5, prompt = 337;
     GpuLayer layer = upload_layer(w, 0);
     GpuScratch scratch(prompt);
-    GpuLayerCache gpu_cache{gpu_alloc_half((prompt + 1) * KV_SIZE), gpu_alloc_half((prompt + 1) * KV_SIZE)};
+    GpuCache gpu_cache(prompt + 1);
     float* gpu_x = gpu_alloc(prompt * HIDDEN);
     Cache cache;  // the CPU's
     cache.layers[0].two_byte = true;
     std::printf("%s, layer 0, median of %d runs, copies not included\n", gpu_name().c_str(), runs);
 
-    auto must_match_within = [](const char* name, const Tensor& cpu, const float* gpu_address, float limit) {
-        Tensor gpu{cpu.rows, cpu.cols, std::vector<float>(cpu.data.size())};
-        gpu_download(gpu.data.data(), gpu_address, gpu.data.size());
+    auto must_match = [](const char* name, const Tensor& cpu, const Tensor& gpu, float limit) {
         float worst = worst_gap(gpu, cpu);
         std::printf("  %-7s worst token off by %.1e\n", name, worst);
         if (worst > limit) throw std::runtime_error(std::string("GPU layer does not match the CPU: ") + name);
     };
-    auto must_match = [&](const char* name, const Tensor& cpu, const float* gpu) { must_match_within(name, cpu, gpu, 1e-4f); };
     // Neighbouring 2-byte numbers are up to 1/1024 apart. When the CPU and GPU differ in the last digit
-    // of a float, they can round to different neighbours, so allow one such step.
-    auto must_match_cache = [&](const char* name, const Tensor& cpu, const float* gpu) { must_match_within(name, cpu, gpu, 1e-3f); };
+    // of a float, they can round to different neighbours, so allow the cache one such step.
+    const float limit = 1e-4f, cache_limit = 1e-3f;
     struct Case { int cached, len; };
     for (Case c : {Case{0, prompt}, Case{prompt, 1}}) {  // the prompt, then one token using its cache
         Tensor input = take_rows(w.at("model.embed_tokens.weight"), 2610 + c.cached, c.len), cpu_x;  // [len, 896]
@@ -999,7 +1039,7 @@ void check_gpu_layer() {
             gpu_upload(gpu_x, input.data.data(), input.data.size());
             gpu_wait();
             double start = now_ms();
-            gpu_run_layer(gpu_x, layer, gpu_cache, c.len, c.cached, scratch);
+            gpu_run_layer(gpu_x, layer, 0, gpu_cache, c.len, c.cached, scratch);
             gpu_wait();
             if (r > 0) gpu_ms.push_back(now_ms() - start);  // the first is a warm-up
         }
@@ -1008,13 +1048,11 @@ void check_gpu_layer() {
         double cpu = cpu_ms[runs / 2], gpu = gpu_ms[runs / 2];
         std::printf("%3d cached, %3d new: CPU, one thread %8.2f ms, GPU %6.2f ms, %.1fx faster\n", c.cached, c.len,
                     cpu, gpu, cpu / gpu);
-        must_match("output", cpu_x, gpu_x);
-        float* wide = gpu_alloc(cache.layers[0].k.data.size());
-        gpu_to_float(wide, gpu_cache.k, int(cache.layers[0].k.data.size()));
-        must_match_cache("keys", cache.layers[0].k, wide);
-        gpu_to_float(wide, gpu_cache.v, int(cache.layers[0].v.data.size()));
-        must_match_cache("values", cache.layers[0].v, wide);
-        gpu_free(wide);
+        Tensor output{c.len, HIDDEN, std::vector<float>(cpu_x.data.size())};
+        gpu_download(output.data.data(), gpu_x, output.data.size());
+        must_match("output", cpu_x, output, limit);
+        must_match("keys", cache.layers[0].k, gpu_cache.read_back(0, false, c.cached + c.len), cache_limit);
+        must_match("values", cache.layers[0].v, gpu_cache.read_back(0, true, c.cached + c.len), cache_limit);
     }
 }
 
@@ -1023,16 +1061,13 @@ struct GpuModel {
     const Weights& cpu;  // the embedding lookup stays on the CPU
     int max_tokens;
     GpuLayer layers[LAYERS];
-    GpuLayerCache cache[LAYERS];
+    GpuCache cache;
     float *final_norm, *x, *scores;
     uint16_t* score_weights;
     GpuScratch scratch;
 
-    GpuModel(const Weights& w, int max_tokens) : cpu(w), max_tokens(max_tokens), scratch(max_tokens) {
-        for (int n = 0; n < LAYERS; n++) {
-            layers[n] = upload_layer(w, n);
-            cache[n] = {gpu_alloc_half(size_t(max_tokens) * KV_SIZE), gpu_alloc_half(size_t(max_tokens) * KV_SIZE)};
-        }
+    GpuModel(const Weights& w, int max_tokens) : cpu(w), max_tokens(max_tokens), cache(max_tokens), scratch(max_tokens) {
+        for (int n = 0; n < LAYERS; n++) layers[n] = upload_layer(w, n);
         final_norm = upload(w.at("model.norm.weight"));
         score_weights = upload_half(flip(w.at("model.embed_tokens.weight")));  // [896, 151936]
         x = gpu_alloc(size_t(max_tokens) * HIDDEN);
@@ -1046,7 +1081,7 @@ struct GpuModel {
         if (first_position + len > max_tokens || rows > MAX_NEW_TOKENS) throw std::runtime_error("GpuModel: too many tokens");
         Tensor start = embed(ids, cpu.at("model.embed_tokens.weight"));  // [len, 896]
         gpu_upload(x, start.data.data(), start.data.size());
-        for (int n = 0; n < LAYERS; n++) gpu_run_layer(x, layers[n], cache[n], len, first_position, scratch);
+        for (int n = 0; n < LAYERS; n++) gpu_run_layer(x, layers[n], n, cache, len, first_position, scratch);
         gpu_norm(scratch.normed, x + size_t(len - rows) * HIDDEN, final_norm, rows);  // [rows, 896]
         gpu_matmul(scores, scratch.normed, score_weights, rows, HIDDEN, VOCAB);       // [rows, 151936]
         Tensor out{rows, VOCAB, std::vector<float>(size_t(rows) * VOCAB)};
@@ -1076,8 +1111,9 @@ const int TEST_MAX_TOKENS = 512;  // enough for our longest prompt plus its answ
 void check_gpu_generate() {
     Weights w = load_weights(model_path());
     GpuModel model(w, TEST_MAX_TOKENS);
-    std::printf("%s, KV cache %.1f KiB per token\n", gpu_name().c_str(),
-                LAYERS * 2 * KV_SIZE * sizeof(*model.cache[0].k) / 1024.0);
+    std::printf("%s, KV cache in %lld KiB blocks, the agent's are", gpu_name().c_str(), (long long)(BLOCK_BYTES / 1024));
+    for (int i = 0; i < 6; i++) std::printf(" %d", model.cache.blocks[i]);
+    std::printf(" ...\n");
     for (const Answer& answer : load_answers()) {
         bool with_cache = gpu_generate(model, answer.prompt) == answer.output;
 
