@@ -98,7 +98,7 @@ void gpu_add(float* x, const float* change, int count) {
 
 // Matrix multiply. x is [len, input], out is [len, output].
 //
-// The simple version, best for one or a few tokens. One thread per output number. The loops over tokens and outputs became threads; only the loop
+// The simple version, only here to compare with. One thread per output number. The loops over tokens and outputs became threads; only the loop
 // over the inputs is left.
 //
 // The weights are stored flipped, as [input, output]. 32 threads (a warp) run in step, and memory
@@ -117,6 +117,37 @@ __global__ void matmul_kernel(float* out, const float* x, const __half* w, int l
 void gpu_matmul_simple(float* out, const float* x, const uint16_t* w, int len, int input, int output) {
     matmul_kernel<<<blocks_for(len * output), THREADS>>>(out, x, as_half(w), len, input, output);
     check(cudaGetLastError(), "gpu_matmul_simple");
+}
+
+// The split version, for one or a few tokens. With one thread per output, a single token gives the
+// GPU too few threads to keep it busy, and each one has a long sum to do by itself. Here 16 helpers
+// share each output's sum. A block is 16 outputs x 16 helpers.
+const int SPLIT_OUTPUTS = 16, HELPERS = 16;
+const int SPLIT_THREADS = SPLIT_OUTPUTS * HELPERS;
+
+__global__ void matmul_split_kernel(float* out, const float* x, const __half* w, int len, int input, int output) {
+    __shared__ float partial[SPLIT_THREADS];  // [helper, output]
+    int column = threadIdx.x % SPLIT_OUTPUTS, helper = threadIdx.x / SPLIT_OUTPUTS;
+    int i = blockIdx.x * SPLIT_OUTPUTS + column;  // which output number I help with
+    bool real = i < len * output;                 // the last block can have outputs to spare
+    int t = i / output;  // its token: a row of x
+    int o = i % output;  // its output: a column of w
+    float sum = 0;
+    if (real)
+        for (int k = helper; k < input; k += HELPERS) sum += x[t * input + k] * __half2float(w[k * output + o]);
+    partial[threadIdx.x] = sum;
+    __syncthreads();  // wait until every helper has written its part
+    if (helper == 0 && real) {
+        float total = 0;
+        for (int h = 0; h < HELPERS; h++) total += partial[h * SPLIT_OUTPUTS + column];
+        out[i] = total;
+    }
+}
+
+void gpu_matmul_split(float* out, const float* x, const uint16_t* w, int len, int input, int output) {
+    int blocks = (len * output + SPLIT_OUTPUTS - 1) / SPLIT_OUTPUTS;
+    matmul_split_kernel<<<blocks, SPLIT_THREADS>>>(out, x, as_half(w), len, input, output);
+    check(cudaGetLastError(), "gpu_matmul_split");
 }
 
 // The tiled version, for many tokens. Tokens share the same weights, so a block fetches a piece of
@@ -178,7 +209,7 @@ void gpu_matmul_tiled(float* out, const float* x, const uint16_t* w, int len, in
 const int TILED_FROM = 8;  // with fewer tokens than this, most of a tile would be wasted
 
 void gpu_matmul(float* out, const float* x, const uint16_t* w, int len, int input, int output) {
-    if (len < TILED_FROM) gpu_matmul_simple(out, x, w, len, input, output);
+    if (len < TILED_FROM) gpu_matmul_split(out, x, w, len, input, output);
     else gpu_matmul_tiled(out, x, w, len, input, output);
 }
 
@@ -239,13 +270,16 @@ const int MAX_TOKENS = 12000;  // `percent` below must fit in the 48 KB of share
 // new ones. blend is [len, 14 * 64].
 //
 // The simple version, best for one or a few new tokens.
-// One block per token and head, with 64 threads that work together. They split the job twice:
-// by token while scoring (thread 0 takes tokens 0, 64, 128, ...), then by result number while
-// blending (thread 0 makes number 0 of the 64).
+// One block per token and head, with 256 threads that work together. They split the job twice:
+// by token while scoring (thread 0 takes tokens 0, 256, 512, ...), then by result number while
+// blending: 4 helpers share each of the 64 numbers, taking every 4th token each.
+const int ATTEND_THREADS = 256;
+const int BLEND_HELPERS = ATTEND_THREADS / HEAD;
+
 __global__ void attend_kernel(float* blend, const float* q, const __half* k, const __half* v, int first_position) {
     // __shared__ memory is a small, fast scratchpad that every thread in the block can use.
     extern __shared__ float percent[];  // one per token this query can see; sized at launch
-    __shared__ float everyone[HEAD];    // one slot per thread, for combining their results
+    __shared__ float everyone[ATTEND_THREADS];  // one slot per thread, for combining their results
     int me = threadIdx.x;
     int t = blockIdx.x / HEADS;         // which new token
     int h = blockIdx.x % HEADS;         // which query head
@@ -255,7 +289,7 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
 
     // 1. Score my share of the tokens, and remember the largest score I saw.
     float largest = -INFINITY;
-    for (int j = me; j <= position; j += HEAD) {
+    for (int j = me; j <= position; j += ATTEND_THREADS) {
         const __half* key = k + j * KV_SIZE + shared * HEAD;
         float score = 0;
         for (int i = 0; i < HEAD; i++) score += query[i] * __half2float(key[i]);
@@ -264,21 +298,29 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     }
     everyone[me] = largest;
     __syncthreads();  // wait until every thread has written its slot
-    for (int i = 0; i < HEAD; i++) largest = fmaxf(largest, everyone[i]);
+    for (int i = 0; i < ATTEND_THREADS; i++) largest = fmaxf(largest, everyone[i]);
     __syncthreads();  // wait until every thread has read the slots, because they are reused below
 
     // 2. Softmax: exponentials of my share, then the total over everyone's.
     float sum = 0;
-    for (int j = me; j <= position; j += HEAD) sum += percent[j] = expf(percent[j] - largest);
+    for (int j = me; j <= position; j += ATTEND_THREADS) sum += percent[j] = expf(percent[j] - largest);
     everyone[me] = sum;
     __syncthreads();  // after this, every percent[j] and every slot is ready
     float total = 0;
-    for (int i = 0; i < HEAD; i++) total += everyone[i];
+    for (int i = 0; i < ATTEND_THREADS; i++) total += everyone[i];
+    __syncthreads();  // wait until every thread has read the slots, because they are reused below
 
-    // 3. Blend: I make one of the 64 result numbers, from every token's value.
+    // 3. Blend: I help with one of the 64 result numbers, using every 4th token's value.
+    int number = me % HEAD, helper = me / HEAD;
     float result = 0;
-    for (int j = 0; j <= position; j++) result += percent[j] * __half2float(v[j * KV_SIZE + shared * HEAD + me]);
-    blend[(t * HEADS + h) * HEAD + me] = result / total;
+    for (int j = helper; j <= position; j += BLEND_HELPERS)
+        result += percent[j] * __half2float(v[j * KV_SIZE + shared * HEAD + number]);
+    everyone[me] = result;
+    __syncthreads();  // wait until every helper has written its part
+    if (helper == 0) {
+        for (int i = 1; i < BLEND_HELPERS; i++) result += everyone[i * HEAD + number];
+        blend[(t * HEADS + h) * HEAD + number] = result / total;
+    }
 }
 
 void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, int len, int first_position) {
@@ -288,7 +330,7 @@ void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const ui
         std::exit(1);
     }
     // The third number in <<< >>> is the size of `percent` in bytes.
-    attend_kernel<<<len * HEADS, HEAD, total * sizeof(float)>>>(blend, q, as_half(k), as_half(v), first_position);
+    attend_kernel<<<len * HEADS, ATTEND_THREADS, total * sizeof(float)>>>(blend, q, as_half(k), as_half(v), first_position);
     check(cudaGetLastError(), "gpu_attend_simple");
 }
 

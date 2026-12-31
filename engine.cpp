@@ -604,6 +604,7 @@ void gpu_wait();
 std::string gpu_name();
 void gpu_matmul(float* out, const float* x, const uint16_t* w, int len, int input, int output);  // picks one of:
 void gpu_matmul_simple(float* out, const float* x, const uint16_t* w, int len, int input, int output);
+void gpu_matmul_split(float* out, const float* x, const uint16_t* w, int len, int input, int output);
 void gpu_matmul_tiled(float* out, const float* x, const uint16_t* w, int len, int input, int output);
 void gpu_add(float* x, const float* change, int count);
 void gpu_add_bias(float* x, const float* bias, int len, int cols);
@@ -640,36 +641,40 @@ Tensor flip(const Tensor& t) {
 
 void check_gpu_matmul() {
     Weights weights = load_weights(model_path());
-    const Tensor& w = weights.at("model.layers.0.mlp.up_proj.weight");  // [4864, 896]
-    uint16_t* gpu_w = upload_half(flip(w));  // once; the copy is not timed
     const int runs = 5;
-    std::printf("%s, weights [%lld, %lld], median of %d runs, copies not included\n", gpu_name().c_str(),
-                (long long)w.rows, (long long)w.cols, runs);
-    for (int len : {1, 4, 8, 16, 39, 337}) {  // from one generated token up to a long prompt
-        Tensor x = take_rows(weights.at("model.embed_tokens.weight"), 2610, len);  // [len, 896]
-        Tensor cpu, gpu{len, w.rows, std::vector<float>(len * w.rows)};            // [len, 4864]
-        double cpu_ms = median_ms(runs, [&] { cpu = matmul(x, w); });
-        std::printf("%3d tokens: CPU, one thread %8.3f ms\n", len, cpu_ms);
+    std::printf("%s, median of %d runs, copies not included\n", gpu_name().c_str(), runs);
+    for (const char* name : {"up_proj", "down_proj"}) {  // widen 896 to 4,864, and shrink back
+        const Tensor& w = weights.at(std::string("model.layers.0.mlp.") + name + ".weight");  // [output, input]
+        uint16_t* gpu_w = upload_half(flip(w));  // once; the copy is not timed
+        for (int len : {1, 4, 8, 39, 337}) {     // from one generated token up to a long prompt
+            // Real numbers as input: the embedding table, cut into rows of the right width.
+            const Tensor& table = weights.at("model.embed_tokens.weight");
+            Tensor x{len, w.cols, std::vector<float>(table.data.begin(), table.data.begin() + len * w.cols)};
+            Tensor cpu, gpu{len, w.rows, std::vector<float>(len * w.rows)};  // [len, output]
+            double cpu_ms = median_ms(runs, [&] { cpu = matmul(x, w); });
+            std::printf("%-9s %3d tokens: CPU, one thread %8.3f ms\n", name, len, cpu_ms);
 
-        float *gpu_x = upload(x), *gpu_out = gpu_alloc(gpu.data.size());
-        auto test = [&](const char* name, auto multiply) {
-            auto work = [&] {
-                multiply();
-                gpu_wait();
+            float *gpu_x = upload(x), *gpu_out = gpu_alloc(gpu.data.size());
+            auto test = [&](const char* version, auto multiply) {
+                auto work = [&] {
+                    multiply(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows);
+                    gpu_wait();
+                };
+                work();  // warm up, not timed
+                double ms = median_ms(runs, work);
+                gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
+                float worst = worst_gap(gpu, cpu);
+                std::printf("  GPU, %-6s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", version, ms, cpu_ms / ms, worst);
+                if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
             };
-            work();  // warm up, not timed
-            double ms = median_ms(runs, work);
-            gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
-            float worst = worst_gap(gpu, cpu);
-            std::printf("  GPU, %-6s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", name, ms, cpu_ms / ms, worst);
-            if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
-        };
-        test("simple", [&] { gpu_matmul_simple(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
-        test("tiled", [&] { gpu_matmul_tiled(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
-        gpu_free(gpu_x);
-        gpu_free(gpu_out);
+            test("simple", gpu_matmul_simple);
+            test("split", gpu_matmul_split);
+            test("tiled", gpu_matmul_tiled);
+            gpu_free(gpu_x);
+            gpu_free(gpu_out);
+        }
+        gpu_free(gpu_w);
     }
-    gpu_free(gpu_w);
 }
 
 void check_gpu_attend() {
