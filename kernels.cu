@@ -86,32 +86,57 @@ void gpu_matmul_simple(float* out, const float* x, const float* w, int len, int 
 }
 
 // The tiled version, for many tokens. Tokens share the same weights, so a block fetches a piece of
-// them once and uses it for 16 tokens. Each block makes a tile of the answer, 16 tokens x 16
-// outputs, with one thread per number.
-const int TILE = 16;
-const int TILE_THREADS = TILE * TILE;
+// them once and uses it for 32 tokens. Each block makes a tile of the answer: 32 tokens x 64 outputs.
+//
+// Each thread makes 16 of those numbers, for 4 tokens x 4 outputs. That way it reads 4 numbers of x
+// and 4 weights from shared memory and gets 16 multiplications out of them, instead of 1 out of 2.
+const int TILE_TOKENS = 32, TILE_OUTPUTS = 64;
+const int PIECE = 16;             // inputs fetched at a time
+const int ROWS = TILE_TOKENS / 4;   // the threads stand in a grid of 8 rows
+const int COLS = TILE_OUTPUTS / 4;  // and 16 columns
+const int TILE_THREADS = ROWS * COLS;
 
 __global__ void matmul_tiled_kernel(float* out, const float* x, const float* w, int len, int input, int output) {
-    __shared__ float x_piece[TILE][TILE];  // [token, input]
-    __shared__ float w_piece[TILE][TILE];  // [input, output]
-    int row = threadIdx.x / TILE, col = threadIdx.x % TILE;  // my place in the tile
-    int tiles_across = (output + TILE - 1) / TILE;
-    int t = blockIdx.x / tiles_across * TILE + row;  // my token
-    int o = blockIdx.x % tiles_across * TILE + col;  // my output
-    float sum = 0;
-    for (int k = 0; k < input; k += TILE) {
-        // Fetch the next pieces together, one number of each per thread. Zero past the edges.
-        x_piece[row][col] = t < len && k + col < input ? x[t * input + k + col] : 0;
-        w_piece[row][col] = k + row < input && o < output ? w[(k + row) * output + o] : 0;
+    __shared__ float x_piece[TILE_TOKENS][PIECE];
+    __shared__ float w_piece[PIECE][TILE_OUTPUTS];
+    int me = threadIdx.x;
+    int tiles_across = (output + TILE_OUTPUTS - 1) / TILE_OUTPUTS;
+    int first_t = blockIdx.x / tiles_across * TILE_TOKENS;   // the tile's first token
+    int first_o = blockIdx.x % tiles_across * TILE_OUTPUTS;  // and first output
+    // My tokens are row, row + 8, row + 16, row + 24, and my outputs are col, col + 16, ... so that
+    // neighbouring threads read neighbouring numbers, which shared memory serves all at once.
+    int row = me / COLS, col = me % COLS;
+    float sum[4][4] = {};  // [my token, my output]
+
+    for (int first_k = 0; first_k < input; first_k += PIECE) {
+        // Fetch the next pieces together: every thread brings a few numbers. Zero past the edges.
+        for (int i = me; i < TILE_TOKENS * PIECE; i += TILE_THREADS) {
+            int t = first_t + i / PIECE, k = first_k + i % PIECE;
+            x_piece[i / PIECE][i % PIECE] = t < len && k < input ? x[t * input + k] : 0;
+        }
+        for (int i = me; i < PIECE * TILE_OUTPUTS; i += TILE_THREADS) {
+            int k = first_k + i / TILE_OUTPUTS, o = first_o + i % TILE_OUTPUTS;
+            w_piece[i / TILE_OUTPUTS][i % TILE_OUTPUTS] = k < input && o < output ? w[k * output + o] : 0;
+        }
         __syncthreads();  // wait until both pieces are complete
-        for (int i = 0; i < TILE; i++) sum += x_piece[row][i] * w_piece[i][col];
+        for (int k = 0; k < PIECE; k++) {
+            float xs[4], ws[4];
+            for (int a = 0; a < 4; a++) xs[a] = x_piece[row + a * ROWS][k];
+            for (int b = 0; b < 4; b++) ws[b] = w_piece[k][col + b * COLS];
+            for (int a = 0; a < 4; a++)
+                for (int b = 0; b < 4; b++) sum[a][b] += xs[a] * ws[b];
+        }
         __syncthreads();  // wait until everyone is done with them, before they are replaced
     }
-    if (t < len && o < output) out[t * output + o] = sum;
+    for (int a = 0; a < 4; a++)
+        for (int b = 0; b < 4; b++) {
+            int t = first_t + row + a * ROWS, o = first_o + col + b * COLS;
+            if (t < len && o < output) out[t * output + o] = sum[a][b];
+        }
 }
 
 void gpu_matmul_tiled(float* out, const float* x, const float* w, int len, int input, int output) {
-    int tiles = ((len + TILE - 1) / TILE) * ((output + TILE - 1) / TILE);
+    int tiles = ((len + TILE_TOKENS - 1) / TILE_TOKENS) * ((output + TILE_OUTPUTS - 1) / TILE_OUTPUTS);
     matmul_tiled_kernel<<<tiles, TILE_THREADS>>>(out, x, w, len, input, output);
     check(cudaGetLastError(), "gpu_matmul_tiled");
 }

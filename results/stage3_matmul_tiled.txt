@@ -1,0 +1,21 @@
+# ./engine gpu_matmul at commit d4ad5a3   (Kaggle notebook, Tesla T4, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+# First tiled version: 16 x 16 tiles, one output number per thread.
+Tesla T4, weights [4864, 896], median of 5 runs, copies not included
+  1 tokens: CPU, one thread    1.810 ms
+  GPU, simple    0.094 ms,  19.2x the CPU, worst token off by 2.6e-07
+  GPU, tiled     0.411 ms,   4.4x the CPU, worst token off by 2.6e-07
+  4 tokens: CPU, one thread    5.148 ms
+  GPU, simple    0.106 ms,  48.4x the CPU, worst token off by 5.1e-07
+  GPU, tiled     0.293 ms,  17.6x the CPU, worst token off by 5.1e-07
+  8 tokens: CPU, one thread    9.932 ms
+  GPU, simple    0.268 ms,  37.0x the CPU, worst token off by 8.2e-07
+  GPU, tiled     0.296 ms,  33.6x the CPU, worst token off by 8.2e-07
+ 16 tokens: CPU, one thread   19.952 ms
+  GPU, simple    0.565 ms,  35.3x the CPU, worst token off by 8.2e-07
+  GPU, tiled     0.301 ms,  66.3x the CPU, worst token off by 8.2e-07
+ 39 tokens: CPU, one thread   49.392 ms
+  GPU, simple    1.457 ms,  33.9x the CPU, worst token off by 9.6e-07
+  GPU, tiled     0.945 ms,  52.3x the CPU, worst token off by 9.6e-07
+337 tokens: CPU, one thread  421.399 ms
+  GPU, simple   12.540 ms,  33.6x the CPU, worst token off by 1.1e-06
+  GPU, tiled     8.258 ms,  51.0x the CPU, worst token off by 1.1e-06
