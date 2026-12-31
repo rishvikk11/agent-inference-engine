@@ -1,0 +1,30 @@
+# ./engine gpu_attend, gpu_generate and gpu_benchmark at commit 1c14183   (Kaggle notebook, Tesla T4, float32, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+Tesla T4, GPU: median of 5 runs, copies not included. CPU: one thread, one run
+ 336 cached,    1 new: CPU     0.444 ms
+  GPU, simple     0.068 ms,    6.5x the CPU, worst token off by 2.5e-06
+  GPU, tiled      0.226 ms,    2.0x the CPU, worst token off by 2.6e-06
+3999 cached,    1 new: CPU     6.183 ms
+  GPU, simple     0.663 ms,    9.3x the CPU, worst token off by 5.0e-06
+  GPU, tiled      2.451 ms,    2.5x the CPU, worst token off by 5.0e-06
+   0 cached,    8 new: CPU     0.052 ms
+  GPU, simple     0.017 ms,    3.0x the CPU, worst token off by 1.2e-05
+  GPU, tiled      0.030 ms,    1.7x the CPU, worst token off by 1.2e-05
+   0 cached,   39 new: CPU     1.096 ms
+  GPU, simple     0.096 ms,   11.4x the CPU, worst token off by 1.2e-05
+  GPU, tiled      0.050 ms,   22.1x the CPU, worst token off by 1.2e-05
+   0 cached,  337 new: CPU    66.790 ms
+  GPU, simple     3.579 ms,   18.7x the CPU, worst token off by 2.0e-05
+  GPU, tiled      0.352 ms,  189.7x the CPU, worst token off by 2.1e-05
+   0 cached, 4000 new: CPU  9963.487 ms
+  GPU, simple   235.727 ms,   42.3x the CPU, worst token off by 2.1e-05
+  GPU, tiled     15.899 ms,  626.7x the CPU, worst token off by 2.1e-05
+3950 cached,   50 new: CPU   278.942 ms
+  GPU, simple     6.146 ms,   45.4x the CPU, worst token off by 1.2e-05
+  GPU, tiled      1.106 ms,  252.2x the CPU, worst token off by 1.2e-05
+Tesla T4
+ 39 prompt tokens, 49 new: with cache match=yes, cache off match=yes
+ 45 prompt tokens,  3 new: with cache match=yes, cache off match=yes
+ 39 prompt tokens, 64 new: with cache match=yes, cache off match=yes
+337 prompt tokens, 64 new: with cache match=yes, cache off match=yes
+Tesla T4,  39 prompt tokens, 49 new, median of 5 runs: total 0.75 s, first step 36 ms, later steps 14.8 ms
+Tesla T4, 337 prompt tokens, 64 new, median of 5 runs: total 1.11 s, first step 122 ms, later steps 15.6 ms
