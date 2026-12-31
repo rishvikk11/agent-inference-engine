@@ -4,7 +4,7 @@ An engine that runs one LLM on one GPU for many AI agents at once. It decides wh
 
 ## Current stage
 
-Stage 3. Only work on the current stage. Update this line when a stage is done.
+Stage 4. Only work on the current stage. Update this line when a stage is done.
 
 1. Python prototype: generate text without a KV cache, then with one. Done when both give the same tokens and the cached version is faster.
 2. C++ engine on the CPU, one request at a time. Done when tokens match PyTorch.

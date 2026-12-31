@@ -603,7 +603,6 @@ void gpu_download(float* cpu, const float* gpu, size_t count);
 void gpu_wait();
 std::string gpu_name();
 void gpu_matmul(float* out, const float* x, const uint16_t* w, int len, int input, int output);  // picks one of:
-void gpu_matmul_simple(float* out, const float* x, const uint16_t* w, int len, int input, int output);
 void gpu_matmul_split(float* out, const float* x, const uint16_t* w, int len, int input, int output);
 void gpu_matmul_tiled(float* out, const float* x, const uint16_t* w, int len, int input, int output);
 void gpu_add(float* x, const float* change, int count);
@@ -667,7 +666,6 @@ void check_gpu_matmul() {
                 std::printf("  GPU, %-6s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", version, ms, cpu_ms / ms, worst);
                 if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
             };
-            test("simple", gpu_matmul_simple);
             test("split", gpu_matmul_split);
             test("tiled", gpu_matmul_tiled);
             gpu_free(gpu_x);

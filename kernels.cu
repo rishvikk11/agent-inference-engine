@@ -98,27 +98,10 @@ void gpu_add(float* x, const float* change, int count) {
 
 // Matrix multiply. x is [len, input], out is [len, output].
 //
-// The simple version, only here to compare with. One thread per output number. The loops over tokens and outputs became threads; only the loop
-// over the inputs is left.
-//
 // The weights are stored flipped, as [input, output]. 32 threads (a warp) run in step, and memory
-// arrives in pieces of 8 floats. At each k, neighbouring threads want outputs o, o+1, o+2, ... so
+// arrives in pieces of 32 bytes. At each k, neighbouring threads want outputs o, o+1, o+2, ... so
 // those numbers have to be neighbours in memory for every piece to be fully used.
-__global__ void matmul_kernel(float* out, const float* x, const __half* w, int len, int input, int output) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= len * output) return;
-    int t = i / output;  // my token: a row of x
-    int o = i % output;  // my output: a column of w
-    float sum = 0;
-    for (int k = 0; k < input; k++) sum += x[t * input + k] * __half2float(w[k * output + o]);
-    out[i] = sum;
-}
-
-void gpu_matmul_simple(float* out, const float* x, const uint16_t* w, int len, int input, int output) {
-    matmul_kernel<<<blocks_for(len * output), THREADS>>>(out, x, as_half(w), len, input, output);
-    check(cudaGetLastError(), "gpu_matmul_simple");
-}
-
+//
 // The split version, for one or a few tokens. With one thread per output, a single token gives the
 // GPU too few threads to keep it busy, and each one has a long sum to do by itself. Here 16 helpers
 // share each output's sum. A block is 16 outputs x 16 helpers.
