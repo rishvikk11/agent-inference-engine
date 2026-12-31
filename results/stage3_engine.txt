@@ -1,0 +1,10 @@
+# ./engine gpu_generate, then ./engine gpu_benchmark, at commit fd6ea27   (Kaggle notebook, Tesla T4, float32, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+Tesla T4
+ 39 prompt tokens, 49 new: with cache match=yes, cache off match=yes
+ 45 prompt tokens,  3 new: with cache match=yes, cache off match=yes
+ 39 prompt tokens, 64 new: with cache match=yes, cache off match=yes
+337 prompt tokens, 64 new: with cache match=yes, cache off match=yes
+Tesla T4,  39 prompt tokens, 49 new, median of 5 runs: total 0.82 s, first step 100 ms, later steps 14.9 ms
+Tesla T4, 337 prompt tokens, 64 new, median of 5 runs: total 2.06 s, first step 1074 ms, later steps 15.6 ms
+CPU, one thread,  39 prompt tokens, 49 new, median of 1 runs: total 14.77 s, first step 4140 ms, later steps 220.6 ms
+CPU, one thread, 337 prompt tokens, 64 new, median of 1 runs: total 50.01 s, first step 35471 ms, later steps 230.2 ms
