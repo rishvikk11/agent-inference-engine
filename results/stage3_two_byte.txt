@@ -1,0 +1,59 @@
+# ./engine gpu_matmul, gpu_attend, gpu_layer, gpu_generate and gpu_benchmark at commit 671e9bd
+# (Kaggle notebook, Tesla T4, fp16 weights and KV cache, float32 math, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+Tesla T4, weights [4864, 896], median of 5 runs, copies not included
+  1 tokens: CPU, one thread    1.366 ms
+  GPU, simple    0.079 ms,  17.2x the CPU, worst token off by 2.6e-07
+  GPU, tiled     0.288 ms,   4.7x the CPU, worst token off by 2.6e-07
+  4 tokens: CPU, one thread    5.437 ms
+  GPU, simple    0.104 ms,  52.4x the CPU, worst token off by 4.9e-07
+  GPU, tiled     0.231 ms,  23.5x the CPU, worst token off by 4.9e-07
+  8 tokens: CPU, one thread    9.243 ms
+  GPU, simple    0.201 ms,  46.0x the CPU, worst token off by 8.2e-07
+  GPU, tiled     0.232 ms,  39.9x the CPU, worst token off by 8.2e-07
+ 16 tokens: CPU, one thread   18.292 ms
+  GPU, simple    0.391 ms,  46.8x the CPU, worst token off by 8.2e-07
+  GPU, tiled     0.232 ms,  78.9x the CPU, worst token off by 8.2e-07
+ 39 tokens: CPU, one thread   44.812 ms
+  GPU, simple    1.019 ms,  44.0x the CPU, worst token off by 9.6e-07
+  GPU, tiled     0.423 ms, 105.9x the CPU, worst token off by 9.6e-07
+337 tokens: CPU, one thread  392.325 ms
+  GPU, simple    9.797 ms,  40.0x the CPU, worst token off by 1.1e-06
+  GPU, tiled     2.210 ms, 177.6x the CPU, worst token off by 1.1e-06
+Tesla T4, GPU: median of 5 runs, copies not included. CPU: one thread, one run
+ 336 cached,    1 new: CPU     0.720 ms
+  GPU, simple     0.106 ms,    6.8x the CPU, worst token off by 5.1e-06
+  GPU, tiled      0.233 ms,    3.1x the CPU, worst token off by 5.0e-06
+3999 cached,    1 new: CPU     9.058 ms
+  GPU, simple     0.658 ms,   13.8x the CPU, worst token off by 7.0e-06
+  GPU, tiled      2.482 ms,    3.6x the CPU, worst token off by 7.0e-06
+   0 cached,    8 new: CPU     0.058 ms
+  GPU, simple     0.030 ms,    2.0x the CPU, worst token off by 1.7e-05
+  GPU, tiled      0.030 ms,    1.9x the CPU, worst token off by 1.7e-05
+   0 cached,   39 new: CPU     0.859 ms
+  GPU, simple     0.093 ms,    9.2x the CPU, worst token off by 1.7e-05
+  GPU, tiled      0.044 ms,   19.5x the CPU, worst token off by 1.7e-05
+   0 cached,  337 new: CPU    63.562 ms
+  GPU, simple     3.403 ms,   18.7x the CPU, worst token off by 1.7e-05
+  GPU, tiled      0.334 ms,  190.3x the CPU, worst token off by 1.7e-05
+   0 cached, 4000 new: CPU  9901.766 ms
+  GPU, simple   236.793 ms,   41.8x the CPU, worst token off by 1.9e-05
+  GPU, tiled     16.513 ms,  599.6x the CPU, worst token off by 1.9e-05
+3950 cached,   50 new: CPU   285.935 ms
+  GPU, simple     6.112 ms,   46.8x the CPU, worst token off by 7.9e-06
+  GPU, tiled      0.951 ms,  300.7x the CPU, worst token off by 7.9e-06
+Tesla T4, layer 0, median of 5 runs, copies not included
+  0 cached, 337 new: CPU, one thread  1432.53 ms, GPU   9.01 ms, 159.0x faster
+  output  worst token off by 2.1e-05
+  keys    worst token off by 3.0e-05
+  values  worst token off by 3.2e-04
+337 cached,   1 new: CPU, one thread     6.16 ms, GPU   0.91 ms, 6.8x faster
+  output  worst token off by 2.4e-06
+  keys    worst token off by 3.0e-05
+  values  worst token off by 3.2e-04
+Tesla T4, KV cache 12.0 KiB per token
+ 39 prompt tokens, 49 new: with cache match=yes, cache off match=yes, closest call 0.0719
+ 45 prompt tokens,  3 new: with cache match=yes, cache off match=yes, closest call 5.8713
+ 39 prompt tokens, 64 new: with cache match=yes, cache off match=yes, closest call 0.3058
+337 prompt tokens, 64 new: with cache match=yes, cache off match=yes, closest call 0.0162
+Tesla T4,  39 prompt tokens, 49 new, median of 5 runs: total 0.64 s, first step 35 ms, later steps 12.5 ms
+Tesla T4, 337 prompt tokens, 64 new, median of 5 runs: total 0.96 s, first step 123 ms, later steps 13.2 ms
