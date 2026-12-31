@@ -14,7 +14,7 @@
 // Step 3, the middle of attention on the GPU: ./engine gpu_attend
 // Step 4, a whole layer on the GPU:          ./engine gpu_layer
 // Step 5, write full answers on the GPU:     ./engine gpu_generate
-//         time them against the CPU:         ./engine gpu_benchmark
+//         time them:                         ./engine gpu_benchmark
 
 #include <algorithm>
 #include <chrono>
@@ -582,7 +582,9 @@ void gpu_upload(float* gpu, const float* cpu, size_t count);
 void gpu_download(float* cpu, const float* gpu, size_t count);
 void gpu_wait();
 std::string gpu_name();
-void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output);
+void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output);  // picks one of:
+void gpu_matmul_simple(float* out, const float* x, const float* w, int len, int input, int output);
+void gpu_matmul_tiled(float* out, const float* x, const float* w, int len, int input, int output);
 void gpu_add(float* x, const float* change, int count);
 void gpu_add_bias(float* x, const float* bias, int len, int cols);
 void gpu_gate(float* up, const float* gate, int count);
@@ -611,11 +613,11 @@ void check_gpu_matmul() {
     const int runs = 5;
     std::printf("%s, weights [%lld, %lld], median of %d runs, copies not included\n", gpu_name().c_str(),
                 (long long)w.rows, (long long)w.cols, runs);
-    for (int len : {39, 1}) {  // reading a prompt, and one step of generating with the KV cache
+    for (int len : {1, 4, 8, 16, 39, 337}) {  // from one generated token up to a long prompt
         Tensor x = take_rows(weights.at("model.embed_tokens.weight"), 2610, len);  // [len, 896]
         Tensor cpu, gpu{len, w.rows, std::vector<float>(len * w.rows)};            // [len, 4864]
         double cpu_ms = median_ms(runs, [&] { cpu = matmul(x, w); });
-        std::printf("%2d tokens: CPU, one thread %8.3f ms\n", len, cpu_ms);
+        std::printf("%3d tokens: CPU, one thread %8.3f ms\n", len, cpu_ms);
 
         float *gpu_x = upload(x), *gpu_out = gpu_alloc(gpu.data.size());
         auto test = [&](const char* name, auto multiply) {
@@ -627,10 +629,11 @@ void check_gpu_matmul() {
             double ms = median_ms(runs, work);
             gpu_download(gpu.data.data(), gpu_out, gpu.data.size());
             float worst = worst_gap(gpu, cpu);
-            std::printf("  GPU, %-16s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", name, ms, cpu_ms / ms, worst);
+            std::printf("  GPU, %-6s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", name, ms, cpu_ms / ms, worst);
             if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
         };
-        test("weights flipped", [&] { gpu_matmul(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
+        test("simple", [&] { gpu_matmul_simple(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
+        test("tiled", [&] { gpu_matmul_tiled(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
         gpu_free(gpu_x);
         gpu_free(gpu_out);
     }
@@ -875,10 +878,6 @@ void gpu_benchmark() {
     gpu_generate(model, load_answers()[1].prompt);  // warm up, not timed
     time_answers(gpu_name().c_str(), 5, [&](const std::vector<int>& prompt, std::vector<double>* step_ms) {
         return gpu_generate(model, prompt, step_ms);
-    });
-    // One run is enough here: the CPU is far slower, and this is only for scale.
-    time_answers("CPU, one thread", 1, [&](const std::vector<int>& prompt, std::vector<double>* step_ms) {
-        return generate(prompt, w, true, step_ms);
     });
 }
 #endif

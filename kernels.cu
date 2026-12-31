@@ -63,7 +63,8 @@ void gpu_add(float* x, const float* change, int count) {
 }
 
 // Matrix multiply. x is [len, input], out is [len, output].
-// One thread per output number. The loops over tokens and outputs became threads; only the loop
+//
+// The simple version, best for one or a few tokens. One thread per output number. The loops over tokens and outputs became threads; only the loop
 // over the inputs is left.
 //
 // The weights are stored flipped, as [input, output]. 32 threads (a warp) run in step, and memory
@@ -79,9 +80,47 @@ __global__ void matmul_kernel(float* out, const float* x, const float* w, int le
     out[i] = sum;
 }
 
-void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output) {
+void gpu_matmul_simple(float* out, const float* x, const float* w, int len, int input, int output) {
     matmul_kernel<<<blocks_for(len * output), THREADS>>>(out, x, w, len, input, output);
-    check(cudaGetLastError(), "gpu_matmul");
+    check(cudaGetLastError(), "gpu_matmul_simple");
+}
+
+// The tiled version, for many tokens. Tokens share the same weights, so a block fetches a piece of
+// them once and uses it for 16 tokens. Each block makes a tile of the answer, 16 tokens x 16
+// outputs, with one thread per number.
+const int TILE = 16;
+const int TILE_THREADS = TILE * TILE;
+
+__global__ void matmul_tiled_kernel(float* out, const float* x, const float* w, int len, int input, int output) {
+    __shared__ float x_piece[TILE][TILE];  // [token, input]
+    __shared__ float w_piece[TILE][TILE];  // [input, output]
+    int row = threadIdx.x / TILE, col = threadIdx.x % TILE;  // my place in the tile
+    int tiles_across = (output + TILE - 1) / TILE;
+    int t = blockIdx.x / tiles_across * TILE + row;  // my token
+    int o = blockIdx.x % tiles_across * TILE + col;  // my output
+    float sum = 0;
+    for (int k = 0; k < input; k += TILE) {
+        // Fetch the next pieces together, one number of each per thread. Zero past the edges.
+        x_piece[row][col] = t < len && k + col < input ? x[t * input + k + col] : 0;
+        w_piece[row][col] = k + row < input && o < output ? w[(k + row) * output + o] : 0;
+        __syncthreads();  // wait until both pieces are complete
+        for (int i = 0; i < TILE; i++) sum += x_piece[row][i] * w_piece[i][col];
+        __syncthreads();  // wait until everyone is done with them, before they are replaced
+    }
+    if (t < len && o < output) out[t * output + o] = sum;
+}
+
+void gpu_matmul_tiled(float* out, const float* x, const float* w, int len, int input, int output) {
+    int tiles = ((len + TILE - 1) / TILE) * ((output + TILE - 1) / TILE);
+    matmul_tiled_kernel<<<tiles, TILE_THREADS>>>(out, x, w, len, input, output);
+    check(cudaGetLastError(), "gpu_matmul_tiled");
+}
+
+const int TILED_FROM = 8;  // with fewer tokens than this, most of a tile would be wasted
+
+void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output) {
+    if (len < TILED_FROM) gpu_matmul_simple(out, x, w, len, input, output);
+    else gpu_matmul_tiled(out, x, w, len, input, output);
 }
 
 // Add a learned bias to every row: x is [len, cols], bias is [cols].
