@@ -1,0 +1,8 @@
+# ./engine gpu_matmul at commit c053de3   (Kaggle notebook, Tesla T4, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+Tesla T4, weights [4864, 896], median of 5 runs, copies not included
+39 tokens: CPU, one thread   45.623 ms
+  GPU, weights by row     13.142 ms,   3.5x the CPU, worst token off by 9.6e-07
+  GPU, weights flipped     1.460 ms,  31.3x the CPU, worst token off by 9.6e-07
+ 1 tokens: CPU, one thread    1.497 ms
+  GPU, weights by row      0.401 ms,   3.7x the CPU, worst token off by 2.6e-07
+  GPU, weights flipped     0.094 ms,  16.0x the CPU, worst token off by 2.6e-07
