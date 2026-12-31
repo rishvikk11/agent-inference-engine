@@ -1,0 +1,10 @@
+# ./engine gpu_layer at commit dc6299d   (Kaggle notebook, Tesla T4, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+Tesla T4, layer 0, median of 5 runs, copies not included
+  0 cached, 337 new: CPU, one thread  1514.57 ms, GPU  44.14 ms, 34.3x faster
+  output  worst token off by 7.9e-06
+  keys    worst token off by 1.2e-07
+  values  worst token off by 2.0e-06
+337 cached,   1 new: CPU, one thread     7.43 ms, GPU   0.58 ms, 12.9x faster
+  output  worst token off by 1.8e-06
+  keys    worst token off by 1.2e-07
+  values  worst token off by 2.0e-06

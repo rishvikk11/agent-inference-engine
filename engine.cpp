@@ -13,6 +13,8 @@
 // Step 2, matrix multiply on the GPU:        ./engine gpu_matmul
 // Step 3, the middle of attention on the GPU: ./engine gpu_attend
 // Step 4, a whole layer on the GPU:          ./engine gpu_layer
+// Step 5, write full answers on the GPU:     ./engine gpu_generate
+//         time them against the CPU:         ./engine gpu_benchmark
 
 #include <algorithm>
 #include <chrono>
@@ -424,18 +426,34 @@ struct Answer {
     std::vector<int> prompt, output;
 };
 
+// The answer key made by prototype.py. All we need from it is the two lists of IDs per prompt.
 std::vector<Answer> load_answers() {
-    std::ifstream file("expected/answers.txt");
-    auto read_ids = [](const std::string& line) {
-        std::istringstream numbers(line);
+    std::ifstream file("reference.json");
+    std::stringstream whole;
+    whole << file.rdbuf();
+    const std::string text = whole.str();
+    size_t at = 0;
+    auto next_list = [&](const std::string& name) {  // read the numbers in  "name": [1, 2, ...]
         std::vector<int> ids;
+        at = text.find("\"" + name + "\": [", at);
+        if (at == std::string::npos) return ids;
+        at = text.find('[', at) + 1;
+        std::string list = text.substr(at, text.find(']', at) - at);
+        std::replace(list.begin(), list.end(), ',', ' ');
+        std::istringstream numbers(list);
         for (int id; numbers >> id;) ids.push_back(id);
         return ids;
     };
     std::vector<Answer> answers;
-    for (std::string prompt, output; std::getline(file, prompt) && std::getline(file, output);)
-        answers.push_back({read_ids(prompt), read_ids(output)});
-    if (answers.empty()) throw std::runtime_error("expected/answers.txt is missing; run prototype.py export");
+    while (true) {
+        Answer answer;
+        answer.prompt = next_list("prompt_ids");
+        if (at == std::string::npos) break;
+        answer.output = next_list("output_ids");
+        if (answer.prompt.empty() || answer.output.empty()) throw std::runtime_error("reference.json is damaged");
+        answers.push_back(answer);
+    }
+    if (answers.size() != 4) throw std::runtime_error("expected 4 answers in reference.json; run from the project folder");
     return answers;
 }
 
@@ -526,26 +544,34 @@ void check_generate() {
     }
 }
 
-void benchmark() {
-    Weights w = load_weights(model_path());
-    std::vector<Answer> answers = load_answers();
-    const int runs = 3;
+// Time writing the answers to the short and the long prompt. generate(prompt, step_ms) does the work.
+template <typename F>
+void time_answers(const char* name, int runs, F generate) {
     auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
-    for (const Answer& answer : {answers[0], answers[3]}) {  // the short and the long prompt
+    std::vector<Answer> answers = load_answers();
+    for (const Answer& answer : {answers[0], answers[3]}) {
         std::vector<double> total, first, later;
         for (int r = 0; r < runs; r++) {
             std::vector<double> steps;
-            if (generate(answer.prompt, w, true, &steps) != answer.output) throw std::runtime_error("wrong tokens");
+            if (generate(answer.prompt, &steps) != answer.output) throw std::runtime_error("wrong tokens");
             double sum = 0;
             for (double ms : steps) sum += ms;
             total.push_back(sum);
             first.push_back(steps[0]);
             later.insert(later.end(), steps.begin() + 1, steps.end());
         }
-        std::printf("%3zu prompt tokens, %zu new, with cache, one thread, median of %d runs: "
-                    "total %.2f s, first step %.0f ms, later steps %.1f ms\n", answer.prompt.size(),
-                    answer.output.size(), runs, median(total) / 1000, median(first), median(later));
+        std::printf("%s, %3zu prompt tokens, %zu new, median of %d runs: total %.2f s, first step %.0f ms, "
+                    "later steps %.1f ms\n", name, answer.prompt.size(), answer.output.size(), runs,
+                    median(total) / 1000, median(first), median(later));
+        std::fflush(stdout);
     }
+}
+
+void benchmark() {
+    Weights w = load_weights(model_path());
+    time_answers("CPU, one thread", 3, [&](const std::vector<int>& prompt, std::vector<double>* step_ms) {
+        return generate(prompt, w, true, step_ms);
+    });
 }
 
 #ifdef GPU
@@ -767,6 +793,94 @@ void check_gpu_layer() {
         must_match("values", cache.layers[0].v, gpu_cache.v);
     }
 }
+
+// The whole model in GPU memory, with working space and one agent's KV cache.
+struct GpuModel {
+    const Weights& cpu;  // the embedding lookup stays on the CPU
+    int max_tokens;
+    GpuLayer layers[LAYERS];
+    GpuLayerCache cache[LAYERS];
+    float *final_norm, *score_weights, *x, *scores;
+    GpuScratch scratch;
+
+    GpuModel(const Weights& w, int max_tokens) : cpu(w), max_tokens(max_tokens), scratch(max_tokens) {
+        for (int n = 0; n < LAYERS; n++) {
+            layers[n] = upload_layer(w, n);
+            cache[n] = {gpu_alloc(size_t(max_tokens) * KV_SIZE), gpu_alloc(size_t(max_tokens) * KV_SIZE)};
+        }
+        final_norm = upload(w.at("model.norm.weight"));
+        score_weights = upload(flip(w.at("model.embed_tokens.weight")));  // [896, 151936]
+        x = gpu_alloc(size_t(max_tokens) * HIDDEN);
+        scores = gpu_alloc(size_t(MAX_NEW_TOKENS) * VOCAB);
+    }
+
+    // Run new tokens through all 24 layers, then score the last `rows` of them: [rows, 151936].
+    // The tokens before first_position must already be in the cache.
+    Tensor run(const std::vector<int>& ids, int first_position, int rows = 1) {
+        int len = int(ids.size());
+        if (first_position + len > max_tokens || rows > MAX_NEW_TOKENS) throw std::runtime_error("GpuModel: too many tokens");
+        Tensor start = embed(ids, cpu.at("model.embed_tokens.weight"));  // [len, 896]
+        gpu_upload(x, start.data.data(), start.data.size());
+        for (int n = 0; n < LAYERS; n++) gpu_run_layer(x, layers[n], cache[n], len, first_position, scratch);
+        gpu_norm(scratch.normed, x + size_t(len - rows) * HIDDEN, final_norm, rows);  // [rows, 896]
+        gpu_matmul(scores, scratch.normed, score_weights, rows, HIDDEN, VOCAB);       // [rows, 151936]
+        Tensor out{rows, VOCAB, std::vector<float>(size_t(rows) * VOCAB)};
+        gpu_download(out.data.data(), scores, out.data.size());  // this also waits for the GPU to finish
+        return out;
+    }
+};
+
+// Greedy generation with the KV cache, like generate().
+std::vector<int> gpu_generate(GpuModel& model, const std::vector<int>& prompt, std::vector<double>* step_ms = nullptr) {
+    std::vector<int> to_run = prompt, output;
+    int cached = 0;
+    while (int(output.size()) < MAX_NEW_TOKENS) {
+        double start = now_ms();
+        int next = best(model.run(to_run, cached), 0);
+        if (step_ms) step_ms->push_back(now_ms() - start);
+        cached += int(to_run.size());
+        output.push_back(next);
+        if (next == END_TOKENS[0] || next == END_TOKENS[1]) break;
+        to_run = {next};
+    }
+    return output;
+}
+
+const int TEST_MAX_TOKENS = 512;  // enough for our longest prompt plus its answer
+
+void check_gpu_generate() {
+    Weights w = load_weights(model_path());
+    GpuModel model(w, TEST_MAX_TOKENS);
+    std::printf("%s\n", gpu_name().c_str());
+    for (const Answer& answer : load_answers()) {
+        bool with_cache = gpu_generate(model, answer.prompt) == answer.output;
+
+        // Cache off, in one pass from position 0, as in check_generate.
+        std::vector<int> all = answer.prompt;
+        all.insert(all.end(), answer.output.begin(), answer.output.end() - 1);
+        Tensor scores = model.run(all, 0, int(answer.output.size()));  // [output, 151936]
+        bool cache_off = true;
+        for (size_t i = 0; i < answer.output.size(); i++) cache_off &= best(scores, i) == answer.output[i];
+
+        std::printf("%3zu prompt tokens, %2zu new: with cache match=%s, cache off match=%s\n", answer.prompt.size(),
+                    answer.output.size(), with_cache ? "yes" : "NO", cache_off ? "yes" : "NO");
+        std::fflush(stdout);
+        if (!with_cache || !cache_off) throw std::runtime_error("tokens differ from reference.json");
+    }
+}
+
+void gpu_benchmark() {
+    Weights w = load_weights(model_path());
+    GpuModel model(w, TEST_MAX_TOKENS);
+    gpu_generate(model, load_answers()[1].prompt);  // warm up, not timed
+    time_answers(gpu_name().c_str(), 5, [&](const std::vector<int>& prompt, std::vector<double>* step_ms) {
+        return gpu_generate(model, prompt, step_ms);
+    });
+    // One run is enough here: the CPU is far slower, and this is only for scale.
+    time_answers("CPU, one thread", 1, [&](const std::vector<int>& prompt, std::vector<double>* step_ms) {
+        return generate(prompt, w, true, step_ms);
+    });
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -782,10 +896,12 @@ int main(int argc, char** argv) {
         else if (command == "gpu_matmul") check_gpu_matmul();
         else if (command == "gpu_attend") check_gpu_attend();
         else if (command == "gpu_layer") check_gpu_layer();
+        else if (command == "gpu_generate") check_gpu_generate();
+        else if (command == "gpu_benchmark") gpu_benchmark();
 #endif
         else {
             std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n"
-                                 "built with -DGPU, also: [gpu_matmul | gpu_attend | gpu_layer]\n");
+                                 "built with -DGPU, also: [gpu_matmul | gpu_attend | gpu_layer | gpu_generate | gpu_benchmark]\n");
             return 1;
         }
     } catch (const std::exception& e) {

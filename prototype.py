@@ -406,7 +406,7 @@ def benchmark():
 
 
 def export():
-    """Write expected/: the answer key as text, and raw float32 numbers for the first prompt."""
+    """Write expected/: raw float32 numbers for the first prompt, row after row."""
     weights = load_weights()
     prompt_ids = load_answers()[0]["prompt_ids"]
     ids, positions = torch.tensor(prompt_ids), torch.arange(len(prompt_ids))  # [len], [len]
@@ -415,10 +415,6 @@ def export():
     def save(name, x):
         x.contiguous().numpy().tofile(f"expected/{name}.bin")
 
-    with open("expected/answers.txt", "w") as f:  # two lines per prompt: its IDs, then the answer's
-        for answer in load_answers():
-            for name in ("prompt_ids", "output_ids"):
-                f.write(" ".join(str(i) for i in answer[name]) + "\n")
     x = weights["model.embed_tokens.weight"][ids]  # [len] -> [len, 896]
     save("embedding", x)
 
