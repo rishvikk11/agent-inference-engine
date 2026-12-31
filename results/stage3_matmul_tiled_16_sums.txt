@@ -1,0 +1,28 @@
+# ./engine gpu_matmul, gpu_generate and gpu_benchmark at commit 455448a   (Kaggle notebook, Tesla T4, float32, nvcc 13.0 -O2 -arch=sm_75, 2026-12-31)
+# Second tiled version: 32 x 64 tiles, 16 output numbers per thread.
+Tesla T4, weights [4864, 896], median of 5 runs, copies not included
+  1 tokens: CPU, one thread    1.644 ms
+  GPU, simple    0.091 ms,  18.1x the CPU, worst token off by 2.6e-07
+  GPU, tiled     0.206 ms,   8.0x the CPU, worst token off by 2.6e-07
+  4 tokens: CPU, one thread    4.614 ms
+  GPU, simple    0.111 ms,  41.5x the CPU, worst token off by 5.1e-07
+  GPU, tiled     0.211 ms,  21.9x the CPU, worst token off by 5.1e-07
+  8 tokens: CPU, one thread    9.909 ms
+  GPU, simple    0.268 ms,  37.0x the CPU, worst token off by 8.2e-07
+  GPU, tiled     0.210 ms,  47.1x the CPU, worst token off by 8.2e-07
+ 16 tokens: CPU, one thread   19.573 ms
+  GPU, simple    0.599 ms,  32.7x the CPU, worst token off by 8.2e-07
+  GPU, tiled     0.229 ms,  85.5x the CPU, worst token off by 8.2e-07
+ 39 tokens: CPU, one thread   47.917 ms
+  GPU, simple    1.473 ms,  32.5x the CPU, worst token off by 9.6e-07
+  GPU, tiled     0.421 ms, 113.7x the CPU, worst token off by 9.6e-07
+337 tokens: CPU, one thread  411.331 ms
+  GPU, simple   12.601 ms,  32.6x the CPU, worst token off by 1.1e-06
+  GPU, tiled     2.211 ms, 186.1x the CPU, worst token off by 1.1e-06
+Tesla T4
+ 39 prompt tokens, 49 new: with cache match=yes, cache off match=yes
+ 45 prompt tokens,  3 new: with cache match=yes, cache off match=yes
+ 39 prompt tokens, 64 new: with cache match=yes, cache off match=yes
+337 prompt tokens, 64 new: with cache match=yes, cache off match=yes
+Tesla T4,  39 prompt tokens, 49 new, median of 5 runs: total 0.75 s, first step 36 ms, later steps 14.8 ms
+Tesla T4, 337 prompt tokens, 64 new, median of 5 runs: total 1.14 s, first step 157 ms, later steps 15.5 ms
