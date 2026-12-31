@@ -12,6 +12,7 @@
 // Build: nvcc -O2 -arch=sm_75 -DGPU engine.cpp kernels.cu -o engine
 // Step 2, matrix multiply on the GPU:        ./engine gpu_matmul
 // Step 3, the middle of attention on the GPU: ./engine gpu_attend
+// Step 4, a whole layer on the GPU:          ./engine gpu_layer
 
 #include <algorithm>
 #include <chrono>
@@ -215,6 +216,9 @@ Tensor project(const Tensor& x, const Weights& w, const std::string& name) {
     return out;
 }
 
+// How far pair i of a head turns per position: from 1 radian down to almost nothing.
+float rope_speed(int i) { return 1 / std::pow(1'000'000.0f, 2.0f * i / HEAD); }  // 1e6 is rope_theta
+
 // RoPE: turn each pair of numbers by an angle that grows with the token's position.
 // Changes x in place. Row t is the token at position first_position + t.
 void rotate(Tensor& x, int first_position) {
@@ -222,8 +226,7 @@ void rotate(Tensor& x, int first_position) {
     for (int64_t t = 0; t < x.rows; t++) {
         float cos[PAIRS], sin[PAIRS];  // the same for every head of this token
         for (int i = 0; i < PAIRS; i++) {
-            float speed = 1 / std::pow(1'000'000.0f, 2.0f * i / HEAD);  // 1e6 is rope_theta
-            float angle = (first_position + t) * speed;
+            float angle = (first_position + t) * rope_speed(i);
             cos[i] = std::cos(angle);
             sin[i] = std::sin(angle);
         }
@@ -554,7 +557,11 @@ void gpu_download(float* cpu, const float* gpu, size_t count);
 void gpu_wait();
 std::string gpu_name();
 void gpu_matmul(float* out, const float* x, const float* w, int len, int input, int output);
-void gpu_matmul_by_row(float* out, const float* x, const float* w, int len, int input, int output);
+void gpu_add(float* x, const float* change, int count);
+void gpu_add_bias(float* x, const float* bias, int len, int cols);
+void gpu_gate(float* up, const float* gate, int count);
+void gpu_norm(float* out, const float* x, const float* weight, int len);
+void gpu_rotate(float* x, const float* speeds, int len, int heads, int first_position);
 void gpu_attend(float* blend, const float* q, const float* k, const float* v, int len, int first_position);
 
 float* upload(const Tensor& t) {
@@ -574,7 +581,7 @@ Tensor flip(const Tensor& t) {
 void check_gpu_matmul() {
     Weights weights = load_weights(model_path());
     const Tensor& w = weights.at("model.layers.0.mlp.up_proj.weight");  // [4864, 896]
-    float *gpu_w = upload(w), *gpu_w_flipped = upload(flip(w));  // once; copies are not timed
+    float* gpu_w = upload(flip(w));  // once; the copy is not timed
     const int runs = 5;
     std::printf("%s, weights [%lld, %lld], median of %d runs, copies not included\n", gpu_name().c_str(),
                 (long long)w.rows, (long long)w.cols, runs);
@@ -597,13 +604,11 @@ void check_gpu_matmul() {
             std::printf("  GPU, %-16s %8.3f ms, %5.1fx the CPU, worst token off by %.1e\n", name, ms, cpu_ms / ms, worst);
             if (worst > 1e-4f) throw std::runtime_error("GPU matmul does not match the CPU");
         };
-        test("weights by row", [&] { gpu_matmul_by_row(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
-        test("weights flipped", [&] { gpu_matmul(gpu_out, gpu_x, gpu_w_flipped, len, w.cols, w.rows); });
+        test("weights flipped", [&] { gpu_matmul(gpu_out, gpu_x, gpu_w, len, w.cols, w.rows); });
         gpu_free(gpu_x);
         gpu_free(gpu_out);
     }
     gpu_free(gpu_w);
-    gpu_free(gpu_w_flipped);
 }
 
 void check_gpu_attend() {
@@ -641,6 +646,127 @@ void check_gpu_attend() {
         if (worst > 1e-4f) throw std::runtime_error("GPU attention does not match the CPU");
     }
 }
+
+// One layer's weights in GPU memory. The multiply weights are flipped to [input, output].
+struct GpuLayer {
+    float *input_norm, *q, *q_bias, *k, *k_bias, *v, *v_bias, *o, *post_norm, *gate, *up, *down;
+};
+
+GpuLayer upload_layer(const Weights& w, int n) {
+    const std::string layer = "model.layers." + std::to_string(n) + ".";
+    auto plain = [&](const char* name) { return upload(w.at(layer + name)); };
+    auto flipped = [&](const char* name) { return upload(flip(w.at(layer + name))); };
+    GpuLayer g;
+    g.input_norm = plain("input_layernorm.weight");
+    g.q = flipped("self_attn.q_proj.weight");
+    g.q_bias = plain("self_attn.q_proj.bias");
+    g.k = flipped("self_attn.k_proj.weight");
+    g.k_bias = plain("self_attn.k_proj.bias");
+    g.v = flipped("self_attn.v_proj.weight");
+    g.v_bias = plain("self_attn.v_proj.bias");
+    g.o = flipped("self_attn.o_proj.weight");
+    g.post_norm = plain("post_attention_layernorm.weight");
+    g.gate = flipped("mlp.gate_proj.weight");
+    g.up = flipped("mlp.up_proj.weight");
+    g.down = flipped("mlp.down_proj.weight");
+    return g;
+}
+
+// Room for temporary results, reserved once and reused by every layer and every step.
+struct GpuScratch {
+    float *normed, *q, *blend, *change, *gate, *up, *speeds;
+    explicit GpuScratch(int max_len) {
+        normed = gpu_alloc(size_t(max_len) * HIDDEN);
+        q = gpu_alloc(size_t(max_len) * HIDDEN);
+        blend = gpu_alloc(size_t(max_len) * HIDDEN);
+        change = gpu_alloc(size_t(max_len) * HIDDEN);
+        gate = gpu_alloc(size_t(max_len) * FF_HIDDEN);
+        up = gpu_alloc(size_t(max_len) * FF_HIDDEN);
+        Tensor s{1, HEAD / 2, std::vector<float>(HEAD / 2)};
+        for (int i = 0; i < HEAD / 2; i++) s.data[i] = rope_speed(i);
+        speeds = upload(s);
+    }
+};
+
+// One layer's KV cache: room for a fixed number of tokens, filled from the front.
+struct GpuLayerCache {
+    float *k, *v;  // [max tokens, 128] each
+};
+
+// The same steps as run_layer. x is [len, 896] in GPU memory and is updated in place.
+void gpu_run_layer(float* x, const GpuLayer& w, GpuLayerCache& cache, int len, int first_position, GpuScratch& s) {
+    // Attention. The new keys and values are written straight into the next free rows of the cache.
+    float* new_k = cache.k + size_t(first_position) * KV_SIZE;
+    float* new_v = cache.v + size_t(first_position) * KV_SIZE;
+    gpu_norm(s.normed, x, w.input_norm, len);                 // [len, 896]
+    gpu_matmul(s.q, s.normed, w.q, len, HIDDEN, HIDDEN);      // [len, 896] -> [len, 14 * 64]
+    gpu_matmul(new_k, s.normed, w.k, len, HIDDEN, KV_SIZE);   // [len, 896] -> [len, 2 * 64]
+    gpu_matmul(new_v, s.normed, w.v, len, HIDDEN, KV_SIZE);   // [len, 896] -> [len, 2 * 64]
+    gpu_add_bias(s.q, w.q_bias, len, HIDDEN);
+    gpu_add_bias(new_k, w.k_bias, len, KV_SIZE);
+    gpu_add_bias(new_v, w.v_bias, len, KV_SIZE);
+    gpu_rotate(s.q, s.speeds, len, HEADS, first_position);
+    gpu_rotate(new_k, s.speeds, len, KV_HEADS, first_position);
+    gpu_attend(s.blend, s.q, cache.k, cache.v, len, first_position);  // [len, 14 * 64]
+    gpu_matmul(s.change, s.blend, w.o, len, HIDDEN, HIDDEN);  // [len, 896] -> [len, 896]
+    gpu_add(x, s.change, len * HIDDEN);
+
+    // Feed-forward.
+    gpu_norm(s.normed, x, w.post_norm, len);                       // [len, 896]
+    gpu_matmul(s.gate, s.normed, w.gate, len, HIDDEN, FF_HIDDEN);  // [len, 896] -> [len, 4864]
+    gpu_matmul(s.up, s.normed, w.up, len, HIDDEN, FF_HIDDEN);      // [len, 896] -> [len, 4864]
+    gpu_gate(s.up, s.gate, len * FF_HIDDEN);
+    gpu_matmul(s.change, s.up, w.down, len, FF_HIDDEN, HIDDEN);    // [len, 4864] -> [len, 896]
+    gpu_add(x, s.change, len * HIDDEN);
+}
+
+void check_gpu_layer() {
+    Weights w = load_weights(model_path());
+    const int runs = 5, prompt = 337;
+    GpuLayer layer = upload_layer(w, 0);
+    GpuScratch scratch(prompt);
+    GpuLayerCache gpu_cache{gpu_alloc((prompt + 1) * KV_SIZE), gpu_alloc((prompt + 1) * KV_SIZE)};
+    float* gpu_x = gpu_alloc(prompt * HIDDEN);
+    Cache cache;  // the CPU's
+    std::printf("%s, layer 0, median of %d runs, copies not included\n", gpu_name().c_str(), runs);
+
+    auto must_match = [](const char* name, const Tensor& cpu, const float* gpu_address) {
+        Tensor gpu{cpu.rows, cpu.cols, std::vector<float>(cpu.data.size())};
+        gpu_download(gpu.data.data(), gpu_address, gpu.data.size());
+        float worst = worst_gap(gpu, cpu);
+        std::printf("  %-7s worst token off by %.1e\n", name, worst);
+        if (worst > 1e-4f) throw std::runtime_error(std::string("GPU layer does not match the CPU: ") + name);
+    };
+    struct Case { int cached, len; };
+    for (Case c : {Case{0, prompt}, Case{prompt, 1}}) {  // the prompt, then one token using its cache
+        Tensor input = take_rows(w.at("model.embed_tokens.weight"), 2610 + c.cached, c.len), cpu_x;  // [len, 896]
+        const Cache before = cache;
+        std::vector<double> cpu_ms, gpu_ms;
+        for (int r = 0; r < runs; r++) {
+            cache = before;
+            cpu_x = input;
+            double start = now_ms();
+            run_layer(cpu_x, w, 0, cache);
+            cpu_ms.push_back(now_ms() - start);
+        }
+        for (int r = 0; r <= runs; r++) {
+            gpu_upload(gpu_x, input.data.data(), input.data.size());
+            gpu_wait();
+            double start = now_ms();
+            gpu_run_layer(gpu_x, layer, gpu_cache, c.len, c.cached, scratch);
+            gpu_wait();
+            if (r > 0) gpu_ms.push_back(now_ms() - start);  // the first is a warm-up
+        }
+        std::sort(cpu_ms.begin(), cpu_ms.end());
+        std::sort(gpu_ms.begin(), gpu_ms.end());
+        double cpu = cpu_ms[runs / 2], gpu = gpu_ms[runs / 2];
+        std::printf("%3d cached, %3d new: CPU, one thread %8.2f ms, GPU %6.2f ms, %.1fx faster\n", c.cached, c.len,
+                    cpu, gpu, cpu / gpu);
+        must_match("output", cpu_x, gpu_x);
+        must_match("keys", cache.layers[0].k, gpu_cache.k);
+        must_match("values", cache.layers[0].v, gpu_cache.v);
+    }
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -655,10 +781,11 @@ int main(int argc, char** argv) {
 #ifdef GPU
         else if (command == "gpu_matmul") check_gpu_matmul();
         else if (command == "gpu_attend") check_gpu_attend();
+        else if (command == "gpu_layer") check_gpu_layer();
 #endif
         else {
             std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n"
-                                 "built with -DGPU, also: [gpu_matmul | gpu_attend]\n");
+                                 "built with -DGPU, also: [gpu_matmul | gpu_attend | gpu_layer]\n");
             return 1;
         }
     } catch (const std::exception& e) {

@@ -84,21 +84,49 @@ void gpu_matmul(float* out, const float* x, const float* w, int len, int input, 
     check(cudaGetLastError(), "gpu_matmul");
 }
 
-// The same with weights as the file stores them, [output, input]. Neighbouring threads read
-// `input` numbers apart. Only here to measure what that costs.
-__global__ void matmul_by_row_kernel(float* out, const float* x, const float* w, int len, int input, int output) {
+// Add a learned bias to every row: x is [len, cols], bias is [cols].
+__global__ void add_bias_kernel(float* x, const float* bias, int count, int cols) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= len * output) return;
-    int t = i / output;
-    int o = i % output;
-    float sum = 0;
-    for (int k = 0; k < input; k++) sum += x[t * input + k] * w[o * input + k];
-    out[i] = sum;
+    if (i < count) x[i] += bias[i % cols];
 }
 
-void gpu_matmul_by_row(float* out, const float* x, const float* w, int len, int input, int output) {
-    matmul_by_row_kernel<<<blocks_for(len * output), THREADS>>>(out, x, w, len, input, output);
-    check(cudaGetLastError(), "gpu_matmul_by_row");
+void gpu_add_bias(float* x, const float* bias, int len, int cols) {
+    add_bias_kernel<<<blocks_for(len * cols), THREADS>>>(x, bias, len * cols, cols);
+    check(cudaGetLastError(), "gpu_add_bias");
+}
+
+// The middle of feed-forward: up = up * silu(gate).
+__global__ void gate_kernel(float* up, const float* gate, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) up[i] *= gate[i] / (1 + expf(-gate[i]));
+}
+
+void gpu_gate(float* up, const float* gate, int count) {
+    gate_kernel<<<blocks_for(count), THREADS>>>(up, gate, count);
+    check(cudaGetLastError(), "gpu_gate");
+}
+
+// RMSNorm: out and x are [len, 896], weight is [896]. One block per token, whose threads share the
+// work of adding up the squares, then each rescale their own numbers.
+const int HIDDEN = 896;
+const int NORM_THREADS = 128;  // so each thread has 896 / 128 = 7 numbers
+
+__global__ void norm_kernel(float* out, const float* x, const float* weight) {
+    __shared__ float everyone[NORM_THREADS];
+    const float* token = x + blockIdx.x * HIDDEN;
+    float sum = 0;
+    for (int i = threadIdx.x; i < HIDDEN; i += NORM_THREADS) sum += token[i] * token[i];
+    everyone[threadIdx.x] = sum;
+    __syncthreads();  // wait until every thread has written its slot
+    float total = 0;
+    for (int i = 0; i < NORM_THREADS; i++) total += everyone[i];
+    float scale = 1 / sqrtf(total / HIDDEN + 1e-6f);
+    for (int i = threadIdx.x; i < HIDDEN; i += NORM_THREADS) out[blockIdx.x * HIDDEN + i] = token[i] * scale * weight[i];
+}
+
+void gpu_norm(float* out, const float* x, const float* weight, int len) {
+    norm_kernel<<<len, NORM_THREADS>>>(out, x, weight);
+    check(cudaGetLastError(), "gpu_norm");
 }
 
 // ---- Attention: score each query against the keys, softmax, and blend the values.
@@ -163,4 +191,25 @@ void gpu_attend(float* blend, const float* q, const float* k, const float* v, in
     // The third number in <<< >>> is the size of `percent` in bytes.
     attend_kernel<<<len * HEADS, HEAD, total * sizeof(float)>>>(blend, q, k, v, first_position);
     check(cudaGetLastError(), "gpu_attend");
+}
+
+// RoPE, one thread per pair of numbers. x is [len, heads * 64]; row t is the token at position
+// first_position + t. speeds holds the 32 turning speeds.
+__global__ void rotate_kernel(float* x, const float* speeds, int pairs, int heads, int first_position) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const int HALF = HEAD / 2;
+    int pair = i % HALF;
+    int t = i / (heads * HALF);
+    float* head = x + i / HALF * HEAD;  // the 64 numbers my pair belongs to
+    float angle = (first_position + t) * speeds[pair];
+    float a = head[pair], b = head[pair + HALF];
+    head[pair] = a * cosf(angle) - b * sinf(angle);
+    head[pair + HALF] = b * cosf(angle) + a * sinf(angle);
+}
+
+void gpu_rotate(float* x, const float* speeds, int len, int heads, int first_position) {
+    int pairs = len * heads * HEAD / 2;
+    rotate_kernel<<<blocks_for(pairs), THREADS>>>(x, speeds, pairs, heads, first_position);
+    check(cudaGetLastError(), "gpu_rotate");
 }
