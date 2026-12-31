@@ -64,3 +64,5 @@ Qwen2.5-0.5B-Instruct: 24 layers, hidden size 896, 14 attention heads, 2 key/val
 ## Credit
 
 Holding a cache for a limited time during tool calls comes from Continuum (https://arxiv.org/abs/2511.02230). The README must credit it.
+
+Splitting the KV cache into fixed-size blocks, with a list of blocks per request, comes from PagedAttention in vLLM (Kwon et al., 2023, https://arxiv.org/abs/2309.06180). The README must credit it too. We leave out its on-demand block allocation, block sharing and preemption: reserving up front means a running request never runs out, and one owner per cache keeps freeing simple.
