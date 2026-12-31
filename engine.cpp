@@ -15,6 +15,9 @@
 // Step 4, a whole layer on the GPU:          ./engine gpu_layer
 // Step 5, write full answers on the GPU:     ./engine gpu_generate
 //         time them:                         ./engine gpu_benchmark
+//
+// Stage 4 shares the GPU between many agents.
+// Step 1, hand out blocks of cache memory:   ./engine blocks   (no GPU needed)
 
 #include <algorithm>
 #include <chrono>
@@ -590,6 +593,161 @@ void benchmark() {
     });
 }
 
+// ---- Stage 4: many agents share one cache memory, cut into equal blocks.
+
+const int BLOCK_TOKENS = 16;
+// One block holds 16 tokens for every layer, keys and values, at 2 bytes per number: 192 KiB.
+const int64_t BLOCK_BYTES = int64_t(BLOCK_TOKENS) * LAYERS * 2 * KV_SIZE * sizeof(uint16_t);
+
+int blocks_needed(int tokens) { return (tokens + BLOCK_TOKENS - 1) / BLOCK_TOKENS; }  // rounded up
+
+// Keeps track of which blocks are free. It deals only in block numbers and never touches the memory.
+// Each agent keeps the list of the blocks it holds, in token order: tokens 0-15 are in the first.
+struct BlockPool {
+    std::vector<int> free;     // the numbers of the free blocks; we take from the end
+    std::vector<bool> in_use;  // [blocks], to catch a block being given back twice
+
+    explicit BlockPool(int blocks) : in_use(blocks, false) {
+        for (int b = blocks - 1; b >= 0; b--) free.push_back(b);  // so block 0 is taken first
+    }
+
+    // Move `count` free blocks to the end of an agent's list. If there aren't enough, take none.
+    bool take(int count, std::vector<int>& blocks) {
+        if (count > int(free.size())) return false;
+        for (int i = 0; i < count; i++) {
+            int b = free.back();
+            free.pop_back();
+            in_use[b] = true;
+            blocks.push_back(b);
+        }
+        return true;
+    }
+
+    // Free all of an agent's blocks.
+    void give_back(std::vector<int>& blocks) {
+        for (int b : blocks) {
+            if (!in_use[b]) throw std::runtime_error("block " + std::to_string(b) + " was given back twice");
+            in_use[b] = false;
+            free.push_back(b);
+        }
+        blocks.clear();
+    }
+};
+
+// Where a token's 128 keys (or values) for one layer start, counted in numbers from the start of the
+// cache memory. The memory is [block, layer, keys or values, 16 tokens, 128].
+const int64_t BLOCK_NUMBERS = BLOCK_BYTES / sizeof(uint16_t);  // 98,304
+int64_t cache_row(const std::vector<int>& blocks, int layer, bool values, int token) {
+    int64_t block = blocks[token / BLOCK_TOKENS];  // which block, from the agent's own list
+    int row = token % BLOCK_TOKENS;                // which of its 16 rows
+    return block * BLOCK_NUMBERS + ((layer * 2 + values) * BLOCK_TOKENS + row) * KV_SIZE;
+}
+
+void must(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(std::string("failed: ") + what);
+}
+
+void check_blocks() {
+    // A pool small enough to follow by hand.
+    BlockPool pool(8);
+    std::vector<int> a, b, c;
+    auto show = [&](const char* what) {
+        std::printf("%-34s", what);
+        for (auto& [name, blocks] : {std::pair{"A", &a}, {"B", &b}, {"C", &c}, {"free", &pool.free}}) {
+            std::string list;
+            for (int block : *blocks) list += " " + std::to_string(block);
+            std::printf(" %s:%-*s", name, name[0] == 'f' ? 0 : 12, list.c_str());
+        }
+        std::printf("\n");
+    };
+    show("start");
+    must(pool.take(blocks_needed(40), a), "A fits");
+    show("A takes 40 tokens = 3 blocks");
+    must(pool.take(blocks_needed(33), b), "B fits");
+    show("B takes 33 tokens = 3 blocks");
+    must(!pool.take(blocks_needed(80), c) && c.empty() && pool.free.size() == 2, "C is refused and takes nothing");
+    show("C wants 80 tokens = 5, refused");
+    pool.give_back(a);
+    show("A is done");
+    must(pool.take(blocks_needed(80), c) && pool.free.empty(), "C fits");
+    show("C tries again");
+
+    std::vector<int> stale = b;
+    pool.give_back(b);
+    bool caught = false;
+    try { pool.give_back(stale); } catch (const std::runtime_error&) { caught = true; }
+    must(caught, "giving blocks back twice is caught");
+
+    // The real size, with agents coming and going at random. After every step, count the holders of
+    // each block from scratch: it must be exactly one, either an agent or the free list.
+    const int blocks = int((int64_t(2) << 30) / BLOCK_BYTES);
+    must(blocks == 10922, "2 GiB is 10,922 blocks");
+    BlockPool big(blocks);
+    std::vector<std::vector<int>> agents(60);
+    std::srand(1);
+    int taken = 0, refused = 0, freed = 0;
+    for (int step = 0; step < 5000; step++) {
+        std::vector<int>& agent = agents[std::rand() % agents.size()];
+        size_t free_before = big.free.size();
+        if (agent.empty()) {
+            int count = blocks_needed(1 + std::rand() % 16000);
+            bool ok = big.take(count, agent);
+            must(ok == (size_t(count) <= free_before), "refused only when there are too few free blocks");
+            must(agent.size() == size_t(ok ? count : 0), "got all the blocks or none");
+            (ok ? taken : refused)++;
+        } else {
+            big.give_back(agent);
+            freed++;
+        }
+        std::vector<int> holders(blocks, 0);
+        for (int block : big.free) holders[block]++;
+        for (auto& held : agents) for (int block : held) holders[block]++;
+        for (int count : holders) must(count == 1, "every block has exactly one holder");
+    }
+    must(taken > 0 && refused > 0 && freed > 0, "the random run tried every case");
+    for (auto& agent : agents) big.give_back(agent);
+    must(int(big.free.size()) == blocks, "every block came back");
+    std::printf("\n%d blocks of %lld KiB: 5000 random steps (%d taken, %d refused, %d freed), all blocks accounted for\n",
+                blocks, (long long)(BLOCK_BYTES / 1024), taken, refused, freed);
+}
+
+// Two agents whose blocks are out of order fill a whole pool. If the rule is right, every number in
+// the memory is written exactly once, and each agent reads back what it wrote.
+void check_cache_rows() {
+    BlockPool pool(8);
+    std::vector<int> a, b, c;
+    must(pool.take(3, a) && pool.take(3, b), "A and B fit");
+    pool.give_back(a);
+    must(pool.take(5, c), "C fits");  // C holds 2 1 0 6 7, as in check_blocks
+    must(cache_row(c, 0, false, 20) == 1 * BLOCK_NUMBERS + 4 * KV_SIZE, "C's token 20 is in block 1, row 4");
+
+    std::vector<int> memory(8 * BLOCK_NUMBERS, -1);  // -1 = never written
+    for (bool writing : {true, false}) {
+        int next = 0;  // a different number for every place, so any mix-up shows
+        for (auto* blocks : {&b, &c})
+            for (int token = 0; token < int(blocks->size()) * BLOCK_TOKENS; token++)
+                for (int layer = 0; layer < LAYERS; layer++)
+                    for (bool values : {false, true}) {
+                        int64_t start = cache_row(*blocks, layer, values, token);
+                        must(start >= 0 && start + KV_SIZE <= int64_t(memory.size()), "the row is inside the memory");
+                        for (int i = 0; i < KV_SIZE; i++, next++) {
+                            if (writing) {
+                                must(memory[start + i] == -1, "no two rows overlap");
+                                memory[start + i] = next;
+                            } else must(memory[start + i] == next, "reads back what was written");
+                        }
+                    }
+    }
+    for (int number : memory) must(number != -1, "no space is left unused");
+    std::printf("\nC's blocks:");
+    for (int block : c) std::printf(" %d", block);
+    std::printf("\n");
+    for (int token : {0, 15, 16, 20, 79})
+        std::printf("C's token %2d: list place %d -> block %d, row %2d, layer 0 keys start at number %lld\n", token,
+                    token / BLOCK_TOKENS, c[token / BLOCK_TOKENS], token % BLOCK_TOKENS, (long long)cache_row(c, 0, false, token));
+    std::printf("all %zu numbers written once and read back correctly\n", memory.size());
+}
+
 #ifdef GPU
 // Defined in kernels.cu. Every pointer here except the `cpu` ones is an address in GPU memory.
 // uint16_t* points at 2-byte numbers: the big weights and the KV cache. Everything else is float.
@@ -963,6 +1121,7 @@ int main(int argc, char** argv) {
         else if (command == "model") check_model();
         else if (command == "generate") check_generate();
         else if (command == "benchmark") benchmark();
+        else if (command == "blocks") { check_blocks(); check_cache_rows(); }
 #ifdef GPU
         else if (command == "gpu_matmul") check_gpu_matmul();
         else if (command == "gpu_attend") check_gpu_attend();
@@ -971,7 +1130,7 @@ int main(int argc, char** argv) {
         else if (command == "gpu_benchmark") gpu_benchmark();
 #endif
         else {
-            std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark]\n"
+            std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark | blocks]\n"
                                  "built with -DGPU, also: [gpu_matmul | gpu_attend | gpu_layer | gpu_generate | gpu_benchmark]\n");
             return 1;
         }
