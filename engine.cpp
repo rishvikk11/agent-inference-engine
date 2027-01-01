@@ -19,6 +19,8 @@
 // Stage 4 shares the GPU between many agents.
 // Step 1, hand out blocks of cache memory:   ./engine blocks   (no GPU needed)
 // Step 2, the GPU reads and saves its cache through a list of blocks: the gpu_ commands above.
+// Step 3, several agents in one GPU step:    ./engine gpu_batch
+//         time them:                         ./engine gpu_batch_benchmark
 
 #include <algorithm>
 #include <chrono>
@@ -755,7 +757,8 @@ void check_cache_rows() {
 // uint16_t* points at 2-byte numbers: the big weights and the KV cache. Everything else is float.
 float* gpu_alloc(size_t count);
 uint16_t* gpu_alloc_half(size_t count);
-int* gpu_upload_list(const int* cpu, size_t count);
+int* gpu_alloc_ints(size_t count);
+void gpu_upload_ints(int* gpu, const int* cpu, size_t count);
 void gpu_free(void* address);
 void gpu_to_half(uint16_t* out, const float* x, int count);
 void gpu_to_float(float* out, const uint16_t* x, int count);
@@ -770,14 +773,12 @@ void gpu_add(float* x, const float* change, int count);
 void gpu_add_bias(float* x, const float* bias, int len, int cols);
 void gpu_gate(float* up, const float* gate, int count);
 void gpu_norm(float* out, const float* x, const float* weight, int len);
-void gpu_rotate(float* x, const float* speeds, int len, int heads, int first_position);
-void gpu_save_rows(uint16_t* cache, const float* rows, const int* blocks, int len, int first_position);
-void gpu_attend(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
-                int len, int first_position);  // picks one of:
+void gpu_rotate(float* x, const float* speeds, const int* positions, int len, int heads);
+void gpu_save_rows(uint16_t* cache, const float* rows, const int* blocks, const int* starts, const int* positions, int len);
 void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
-                int len, int first_position);
+                       const int* starts, const int* positions, int len, int total);
 void gpu_attend_tiled(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
-                int len, int first_position);
+                      int len, int first_position);
 
 float* upload(const Tensor& t) {
     float* gpu = gpu_alloc(t.data.size());
@@ -840,26 +841,28 @@ void check_gpu_matmul() {
     }
 }
 
-// The cache memory on the GPU, and the blocks of the one agent we run for now. The free list is
-// shuffled first, so the agent's blocks are out of order, as they will be once agents come and go.
+// What the CPU remembers about one agent's KV cache. The numbers themselves are in GPU memory.
+struct AgentCache {
+    std::vector<int> blocks;  // the blocks it holds, in token order
+    int cached = 0;           // how many tokens are saved in them
+};
+
+// The cache memory on the GPU, shared by all agents. The free list is shuffled at the start, so that
+// blocks are handed out of order, as they will be once agents come and go.
 struct GpuCache {
     BlockPool pool;
-    uint16_t* memory;         // [blocks, 24 layers, keys or values, 16 tokens, 128]
-    std::vector<int> blocks;  // the agent's list
-    int* gpu_blocks;          // a copy of it in GPU memory, for the kernels
+    uint16_t* memory;  // [blocks, 24 layers, keys or values, 16 tokens, 128]
 
-    explicit GpuCache(int tokens) : pool(2 * blocks_needed(tokens)) {
-        memory = gpu_alloc_half(pool.in_use.size() * BLOCK_NUMBERS);
+    explicit GpuCache(int blocks) : pool(blocks) {
+        memory = gpu_alloc_half(blocks * BLOCK_NUMBERS);
         std::shuffle(pool.free.begin(), pool.free.end(), std::mt19937(1));
-        must(pool.take(blocks_needed(tokens), blocks), "the agent fits");
-        gpu_blocks = gpu_upload_list(blocks.data(), blocks.size());
     }
 
     // One layer's keys (or values) in block 0. The kernels find the other blocks from here.
     uint16_t* layer(int n, bool values) const { return memory + (n * 2 + values) * BLOCK_TOKENS * KV_SIZE; }
 
-    // Copy the agent's first `tokens` rows back to the CPU, finding them with the CPU's cache_row.
-    Tensor read_back(int n, bool values, int tokens) const {
+    // Copy an agent's first `tokens` rows back to the CPU, finding them with the CPU's cache_row.
+    Tensor read_back(const AgentCache& agent, int n, bool values, int tokens) const {
         size_t count = pool.in_use.size() * BLOCK_NUMBERS;
         float* wide = gpu_alloc(count);
         gpu_to_float(wide, memory, int(count));
@@ -868,10 +871,54 @@ struct GpuCache {
         gpu_free(wide);
         Tensor out{tokens, KV_SIZE, {}};  // [tokens, 128]
         for (int t = 0; t < tokens; t++) {
-            auto row = all.begin() + cache_row(blocks, n, values, t);
+            auto row = all.begin() + cache_row(agent.blocks, n, values, t);
             out.data.insert(out.data.end(), row, row + KV_SIZE);
         }
         return out;
+    }
+};
+
+// One agent's part of a step: its next `len` tokens.
+struct Turn {
+    AgentCache* agent;
+    int len;
+};
+
+// Tells the GPU whose row is whose. Every turn's tokens are stacked into one grid, and each row has a
+// position in its agent's text, and the place where its agent's list starts in `blocks`.
+struct GpuBatch {
+    int max_rows, max_blocks;
+    int *positions, *starts, *blocks;  // in GPU memory, one after another: [max rows], [max rows], [max blocks]
+    int len = 0;                       // rows in this step
+    int total = 0;                     // the most tokens any row looks at
+    int first_position = 0;            // of the first row
+    bool one_agent = false;
+
+    GpuBatch(int max_rows, int max_blocks) : max_rows(max_rows), max_blocks(max_blocks) {
+        positions = gpu_alloc_ints(size_t(2) * max_rows + max_blocks);
+        starts = positions + max_rows;
+        blocks = starts + max_rows;
+    }
+
+    void fill(const std::vector<Turn>& turns) {
+        std::vector<int> lists(2 * max_rows);  // the same layout as on the GPU
+        len = total = 0;
+        one_agent = turns.size() == 1;
+        first_position = turns.at(0).agent->cached;
+        for (const Turn& turn : turns) {
+            const AgentCache& agent = *turn.agent;
+            int end = agent.cached + turn.len;
+            must(len + turn.len <= max_rows, "the batch has room for these rows");
+            must(blocks_needed(end) <= int(agent.blocks.size()), "the agent has blocks for its new tokens");
+            for (int position = agent.cached; position < end; position++, len++) {
+                lists[len] = position;
+                lists[max_rows + len] = int(lists.size()) - 2 * max_rows;
+            }
+            lists.insert(lists.end(), agent.blocks.begin(), agent.blocks.end());
+            total = std::max(total, end);
+        }
+        must(int(lists.size()) <= 2 * max_rows + max_blocks, "the batch has room for these block lists");
+        gpu_upload_ints(positions, lists.data(), lists.size());
     }
 };
 
@@ -890,15 +937,19 @@ void check_gpu_attend() {
     rotate(all_k, 0);
     round_to_half(all_k);  // so the CPU works from the same 2-byte cache
     round_to_half(all_v);
-    GpuCache cache(most);
+    GpuCache cache(2 * blocks_needed(most));
+    GpuBatch batch(most, blocks_needed(most));
+    AgentCache agent;
+    must(cache.pool.take(blocks_needed(most), agent.blocks), "the agent fits");
+    batch.fill({{&agent, most}});
     float *wide_k = upload(all_k), *wide_v = upload(all_v);
-    gpu_save_rows(cache.layer(0, false), wide_k, cache.gpu_blocks, most, 0);
-    gpu_save_rows(cache.layer(0, true), wide_v, cache.gpu_blocks, most, 0);
+    gpu_save_rows(cache.layer(0, false), wide_k, batch.blocks, batch.starts, batch.positions, most);
+    gpu_save_rows(cache.layer(0, true), wide_v, batch.blocks, batch.starts, batch.positions, most);
     gpu_wait();
     gpu_free(wide_k);
     gpu_free(wide_v);
-    must(cache.read_back(0, false, most).data == all_k.data, "the keys are where cache_row says");
-    must(cache.read_back(0, true, most).data == all_v.data, "the values are where cache_row says");
+    must(cache.read_back(agent, 0, false, most).data == all_k.data, "the keys are where cache_row says");
+    must(cache.read_back(agent, 0, true, most).data == all_v.data, "the values are where cache_row says");
 
     struct Case { int cached, len; };
     // One new token; prompts from short to agent-sized; and 50 tokens of tool output on a held cache.
@@ -914,7 +965,7 @@ void check_gpu_attend() {
         float *gpu_q = upload(q), *gpu_out = gpu_alloc(gpu.data.size());
         auto test = [&](const char* name, auto attend_on_gpu) {
             auto work = [&] {
-                attend_on_gpu(gpu_out, gpu_q, cache.layer(0, false), cache.layer(0, true), cache.gpu_blocks, c.len, c.cached);
+                attend_on_gpu(gpu_out, gpu_q, cache.layer(0, false), cache.layer(0, true));
                 gpu_wait();
             };
             work();  // warm up, not timed
@@ -925,8 +976,14 @@ void check_gpu_attend() {
             std::fflush(stdout);
             if (worst > 1e-4f) throw std::runtime_error("GPU attention does not match the CPU");
         };
-        test("simple", gpu_attend_simple);
-        test("tiled", gpu_attend_tiled);
+        agent.cached = c.cached;
+        batch.fill({{&agent, c.len}});
+        test("simple", [&](float* out, const float* q, const uint16_t* k, const uint16_t* v) {
+            gpu_attend_simple(out, q, k, v, batch.blocks, batch.starts, batch.positions, batch.len, batch.total);
+        });
+        test("tiled", [&](float* out, const float* q, const uint16_t* k, const uint16_t* v) {
+            gpu_attend_tiled(out, q, k, v, batch.blocks, batch.len, batch.first_position);
+        });
         gpu_free(gpu_q);
         gpu_free(gpu_out);
     }
@@ -975,23 +1032,30 @@ struct GpuScratch {
     }
 };
 
-// The same steps as run_layer. x is [len, 896] in GPU memory and is updated in place.
-void gpu_run_layer(float* x, const GpuLayer& w, int n, const GpuCache& cache, int len, int first_position, GpuScratch& s) {
+const int ATTEND_TILED_FROM = 8;  // new tokens; below this, most of a tile's work would be wasted
+
+// The same steps as run_layer, for all the rows of a batch. x is [len, 896] in GPU memory and is updated in place.
+void gpu_run_layer(float* x, const GpuLayer& w, int n, const GpuCache& cache, const GpuBatch& b, GpuScratch& s) {
+    const int len = b.len;
     // Attention. New keys and values are worked out in float, then saved as 2-byte numbers in
-    // the agent's blocks.
+    // each agent's own blocks.
     uint16_t *keys = cache.layer(n, false), *values = cache.layer(n, true);
     gpu_norm(s.normed, x, w.input_norm, len);                 // [len, 896]
     gpu_matmul(s.q, s.normed, w.q, len, HIDDEN, HIDDEN);      // [len, 896] -> [len, 14 * 64]
     gpu_add_bias(s.q, w.q_bias, len, HIDDEN);
-    gpu_rotate(s.q, s.speeds, len, HEADS, first_position);
+    gpu_rotate(s.q, s.speeds, b.positions, len, HEADS);
     gpu_matmul(s.kv, s.normed, w.k, len, HIDDEN, KV_SIZE);    // [len, 896] -> [len, 2 * 64]
     gpu_add_bias(s.kv, w.k_bias, len, KV_SIZE);
-    gpu_rotate(s.kv, s.speeds, len, KV_HEADS, first_position);
-    gpu_save_rows(keys, s.kv, cache.gpu_blocks, len, first_position);
+    gpu_rotate(s.kv, s.speeds, b.positions, len, KV_HEADS);
+    gpu_save_rows(keys, s.kv, b.blocks, b.starts, b.positions, len);
     gpu_matmul(s.kv, s.normed, w.v, len, HIDDEN, KV_SIZE);    // [len, 896] -> [len, 2 * 64]
     gpu_add_bias(s.kv, w.v_bias, len, KV_SIZE);
-    gpu_save_rows(values, s.kv, cache.gpu_blocks, len, first_position);
-    gpu_attend(s.blend, s.q, keys, values, cache.gpu_blocks, len, first_position);  // [len, 14 * 64]
+    gpu_save_rows(values, s.kv, b.blocks, b.starts, b.positions, len);
+    // The tiled version shares fetched keys between 32 rows, so they must all be the same agent's.
+    if (b.one_agent && len >= ATTEND_TILED_FROM)
+        gpu_attend_tiled(s.blend, s.q, keys, values, b.blocks, len, b.first_position);  // [len, 14 * 64]
+    else
+        gpu_attend_simple(s.blend, s.q, keys, values, b.blocks, b.starts, b.positions, len, b.total);  // [len, 14 * 64]
     gpu_matmul(s.change, s.blend, w.o, len, HIDDEN, HIDDEN);  // [len, 896] -> [len, 896]
     gpu_add(x, s.change, len * HIDDEN);
 
@@ -1009,7 +1073,10 @@ void check_gpu_layer() {
     const int runs = 5, prompt = 337;
     GpuLayer layer = upload_layer(w, 0);
     GpuScratch scratch(prompt);
-    GpuCache gpu_cache(prompt + 1);
+    GpuCache gpu_cache(2 * blocks_needed(prompt + 1));
+    GpuBatch batch(prompt, blocks_needed(prompt + 1));
+    AgentCache agent;
+    must(gpu_cache.pool.take(blocks_needed(prompt + 1), agent.blocks), "the agent fits");
     float* gpu_x = gpu_alloc(prompt * HIDDEN);
     Cache cache;  // the CPU's
     cache.layers[0].two_byte = true;
@@ -1026,6 +1093,8 @@ void check_gpu_layer() {
     struct Case { int cached, len; };
     for (Case c : {Case{0, prompt}, Case{prompt, 1}}) {  // the prompt, then one token using its cache
         Tensor input = take_rows(w.at("model.embed_tokens.weight"), 2610 + c.cached, c.len), cpu_x;  // [len, 896]
+        agent.cached = c.cached;
+        batch.fill({{&agent, c.len}});
         const Cache before = cache;
         std::vector<double> cpu_ms, gpu_ms;
         for (int r = 0; r < runs; r++) {
@@ -1039,7 +1108,7 @@ void check_gpu_layer() {
             gpu_upload(gpu_x, input.data.data(), input.data.size());
             gpu_wait();
             double start = now_ms();
-            gpu_run_layer(gpu_x, layer, 0, gpu_cache, c.len, c.cached, scratch);
+            gpu_run_layer(gpu_x, layer, 0, gpu_cache, batch, scratch);
             gpu_wait();
             if (r > 0) gpu_ms.push_back(now_ms() - start);  // the first is a warm-up
         }
@@ -1051,76 +1120,130 @@ void check_gpu_layer() {
         Tensor output{c.len, HIDDEN, std::vector<float>(cpu_x.data.size())};
         gpu_download(output.data.data(), gpu_x, output.data.size());
         must_match("output", cpu_x, output, limit);
-        must_match("keys", cache.layers[0].k, gpu_cache.read_back(0, false, c.cached + c.len), cache_limit);
-        must_match("values", cache.layers[0].v, gpu_cache.read_back(0, true, c.cached + c.len), cache_limit);
+        must_match("keys", cache.layers[0].k, gpu_cache.read_back(agent, 0, false, c.cached + c.len), cache_limit);
+        must_match("values", cache.layers[0].v, gpu_cache.read_back(agent, 0, true, c.cached + c.len), cache_limit);
     }
 }
 
-// The whole model in GPU memory, with working space and one agent's KV cache.
+// The whole model in GPU memory, with working space and the KV cache that all agents share.
 struct GpuModel {
     const Weights& cpu;  // the embedding lookup stays on the CPU
-    int max_tokens;
     GpuLayer layers[LAYERS];
     GpuCache cache;
+    GpuBatch batch;
     float *final_norm, *x, *scores;
     uint16_t* score_weights;
     GpuScratch scratch;
 
-    GpuModel(const Weights& w, int max_tokens) : cpu(w), max_tokens(max_tokens), cache(max_tokens), scratch(max_tokens) {
+    // max_rows is the most new tokens in one step, over all agents.
+    GpuModel(const Weights& w, int max_rows, int cache_blocks)
+        : cpu(w), cache(cache_blocks), batch(max_rows, cache_blocks), scratch(max_rows) {
         for (int n = 0; n < LAYERS; n++) layers[n] = upload_layer(w, n);
         final_norm = upload(w.at("model.norm.weight"));
         score_weights = upload_half(flip(w.at("model.embed_tokens.weight")));  // [896, 151936]
-        x = gpu_alloc(size_t(max_tokens) * HIDDEN);
+        x = gpu_alloc(size_t(max_rows) * HIDDEN);
         scores = gpu_alloc(size_t(MAX_NEW_TOKENS) * VOCAB);
     }
 
-    // Run new tokens through all 24 layers, then score the last `rows` of them: [rows, 151936].
-    // The tokens before first_position must already be in the cache.
-    Tensor run(const std::vector<int>& ids, int first_position, int rows = 1) {
-        int len = int(ids.size());
-        if (first_position + len > max_tokens || rows > MAX_NEW_TOKENS) throw std::runtime_error("GpuModel: too many tokens");
+    // One step for one or more agents. ids holds every turn's new tokens, one turn after another.
+    // Runs them through all 24 layers and scores the last `rows` tokens of each turn:
+    // [turns * rows, 151936].
+    Tensor run(const std::vector<Turn>& turns, const std::vector<int>& ids, int rows = 1) {
+        batch.fill(turns);
+        int scored = int(turns.size()) * rows;
+        must(int(ids.size()) == batch.len, "every row has a token");
+        must(scored <= MAX_NEW_TOKENS, "there is room for the scores");
         Tensor start = embed(ids, cpu.at("model.embed_tokens.weight"));  // [len, 896]
         gpu_upload(x, start.data.data(), start.data.size());
-        for (int n = 0; n < LAYERS; n++) gpu_run_layer(x, layers[n], n, cache, len, first_position, scratch);
-        gpu_norm(scratch.normed, x + size_t(len - rows) * HIDDEN, final_norm, rows);  // [rows, 896]
-        gpu_matmul(scores, scratch.normed, score_weights, rows, HIDDEN, VOCAB);       // [rows, 151936]
-        Tensor out{rows, VOCAB, std::vector<float>(size_t(rows) * VOCAB)};
+        for (int n = 0; n < LAYERS; n++) gpu_run_layer(x, layers[n], n, cache, batch, scratch);
+        // Gather the last rows of each turn: [len, 896] -> [scored, 896]
+        int end = 0;
+        for (size_t i = 0; i < turns.size(); i++) {
+            end += turns[i].len;
+            gpu_norm(scratch.normed + i * rows * HIDDEN, x + size_t(end - rows) * HIDDEN, final_norm, rows);
+            turns[i].agent->cached += turns[i].len;
+        }
+        gpu_matmul(scores, scratch.normed, score_weights, scored, HIDDEN, VOCAB);  // [scored, 151936]
+        Tensor out{scored, VOCAB, std::vector<float>(size_t(scored) * VOCAB)};
         gpu_download(out.data.data(), scores, out.data.size());  // this also waits for the GPU to finish
         return out;
     }
 };
 
-// Greedy generation with the KV cache, like generate().
-std::vector<int> gpu_generate(GpuModel& model, const std::vector<int>& prompt, std::vector<double>* step_ms = nullptr) {
-    std::vector<int> to_run = prompt, output;
-    int cached = 0;
-    while (int(output.size()) < MAX_NEW_TOKENS) {
-        double start = now_ms();
-        int next = best(model.run(to_run, cached), 0);
-        if (step_ms) step_ms->push_back(now_ms() - start);
-        cached += int(to_run.size());
-        output.push_back(next);
-        if (next == END_TOKENS[0] || next == END_TOKENS[1]) break;
-        to_run = {next};
+// Greedy generation for several agents at once. Every step gives each running agent one new token.
+// With join_every = 0, each prompt first runs by itself, then all agents continue together. Otherwise
+// agent i joins at step i * join_every, with its prompt in the same batch as the others' new tokens.
+std::vector<std::vector<int>> gpu_generate_together(GpuModel& model, const std::vector<std::vector<int>>& prompts,
+                                                    int join_every, std::vector<double>* step_ms = nullptr) {
+    struct Agent {
+        AgentCache cache;
+        std::vector<int> to_run, output;
+        bool done = false;
+    };
+    std::vector<Agent> agents(prompts.size());
+    for (size_t i = 0; i < prompts.size(); i++) {
+        agents[i].to_run = prompts[i];
+        must(model.cache.pool.take(blocks_needed(int(prompts[i].size()) + MAX_NEW_TOKENS), agents[i].cache.blocks),
+             "every agent fits");
     }
-    return output;
+    auto step = [&](const std::vector<Agent*>& running) {
+        double start = now_ms();
+        std::vector<Turn> turns;
+        std::vector<int> ids;
+        for (Agent* a : running) {
+            turns.push_back({&a->cache, int(a->to_run.size())});
+            ids.insert(ids.end(), a->to_run.begin(), a->to_run.end());
+        }
+        Tensor scores = model.run(turns, ids);  // [running, 151936]
+        for (size_t i = 0; i < running.size(); i++) {
+            Agent& a = *running[i];
+            int next = best(scores, i);
+            a.output.push_back(next);
+            a.to_run = {next};
+            a.done = next == END_TOKENS[0] || next == END_TOKENS[1] || int(a.output.size()) == MAX_NEW_TOKENS;
+            if (a.done) model.cache.pool.give_back(a.cache.blocks);
+        }
+        if (step_ms) step_ms->push_back(now_ms() - start);
+    };
+
+    if (join_every == 0)
+        for (Agent& a : agents) step({&a});
+    for (size_t now = 0;; now++) {
+        std::vector<Agent*> running;
+        bool waiting = false;
+        for (size_t i = 0; i < agents.size(); i++) {
+            if (now < i * join_every) waiting = true;
+            else if (!agents[i].done) running.push_back(&agents[i]);
+        }
+        if (!running.empty()) step(running);
+        else if (!waiting) break;
+    }
+    std::vector<std::vector<int>> outputs;
+    for (Agent& a : agents) outputs.push_back(a.output);
+    return outputs;
 }
 
-const int TEST_MAX_TOKENS = 512;  // enough for our longest prompt plus its answer
+std::vector<int> gpu_generate(GpuModel& model, const std::vector<int>& prompt, std::vector<double>* step_ms = nullptr) {
+    return gpu_generate_together(model, {prompt}, 0, step_ms)[0];
+}
+
+const int TEST_ROWS = 512;     // enough for our longest prompt plus its answer
+const int TEST_BLOCKS = 1024;  // 192 MiB of cache memory
 
 void check_gpu_generate() {
     Weights w = load_weights(model_path());
-    GpuModel model(w, TEST_MAX_TOKENS);
-    std::printf("%s, KV cache in %lld KiB blocks, the agent's are", gpu_name().c_str(), (long long)(BLOCK_BYTES / 1024));
-    for (int i = 0; i < 6; i++) std::printf(" %d", model.cache.blocks[i]);
-    std::printf(" ...\n");
+    GpuModel model(w, TEST_ROWS, TEST_BLOCKS);
+    std::printf("%s, one agent at a time\n", gpu_name().c_str());
     for (const Answer& answer : load_answers()) {
         bool with_cache = gpu_generate(model, answer.prompt) == answer.output;
 
         // Cache off, in one pass from position 0, as in check_generate.
         std::vector<int> all = answer.prompt;
         all.insert(all.end(), answer.output.begin(), answer.output.end() - 1);
-        Tensor scores = model.run(all, 0, int(answer.output.size()));  // [output, 151936]
+        AgentCache fresh;
+        must(model.cache.pool.take(blocks_needed(int(all.size())), fresh.blocks), "the agent fits");
+        Tensor scores = model.run({{&fresh, int(all.size())}}, all, int(answer.output.size()));  // [output, 151936]
+        model.cache.pool.give_back(fresh.blocks);
         bool cache_off = true;
         float closest = INFINITY;  // the smallest lead of the right token over the best other one
         for (size_t i = 0; i < answer.output.size(); i++) {
@@ -1140,11 +1263,60 @@ void check_gpu_generate() {
 
 void gpu_benchmark() {
     Weights w = load_weights(model_path());
-    GpuModel model(w, TEST_MAX_TOKENS);
+    GpuModel model(w, TEST_ROWS, TEST_BLOCKS);
     gpu_generate(model, load_answers()[1].prompt);  // warm up, not timed
     time_answers(gpu_name().c_str(), 5, [&](const std::vector<int>& prompt, std::vector<double>* step_ms) {
         return gpu_generate(model, prompt, step_ms);
     });
+}
+
+// Many agents at once must write exactly what each writes alone.
+void check_gpu_batch() {
+    Weights w = load_weights(model_path());
+    GpuModel model(w, TEST_ROWS, TEST_BLOCKS);
+    std::printf("%s, agents run together\n", gpu_name().c_str());
+    std::vector<Answer> answers = load_answers();
+    auto test = [&](const char* name, int copies, int join_every) {
+        std::vector<std::vector<int>> prompts;
+        for (int i = 0; i < copies; i++)
+            for (const Answer& answer : answers) prompts.push_back(answer.prompt);
+        std::vector<std::vector<int>> outputs = gpu_generate_together(model, prompts, join_every);
+        int right = 0;
+        for (size_t i = 0; i < outputs.size(); i++) right += outputs[i] == answers[i % answers.size()].output;
+        std::printf("%-46s %2d of %2zu agents match\n", name, right, outputs.size());
+        std::fflush(stdout);
+        must(right == int(outputs.size()), "every agent writes the same text as alone");
+        must(model.cache.pool.free.size() == model.cache.pool.in_use.size(), "every block came back");
+    };
+    test("4 agents, prompts first", 1, 0);
+    test("4 agents, joining 5 steps apart", 1, 5);
+    test("16 agents, prompts first", 4, 0);
+}
+
+// How long a step takes as more agents share it.
+void gpu_batch_benchmark() {
+    Weights w = load_weights(model_path());
+    GpuModel model(w, TEST_ROWS, TEST_BLOCKS);
+    std::vector<Answer> answers = load_answers();
+    const int kinds[] = {0, 2, 3};  // the answers of 49 tokens or more
+    const int steps = 48;           // so every agent is still running in all of these
+    gpu_generate(model, answers[0].prompt);  // warm up, not timed
+    std::printf("%s, one new token per agent per step, median of %d steps\n", gpu_name().c_str(), steps);
+    double alone = 0;
+    for (int agents : {1, 2, 4, 8, 16, 32}) {
+        std::vector<std::vector<int>> prompts;
+        for (int i = 0; i < agents; i++) prompts.push_back(answers[kinds[i % 3]].prompt);
+        std::vector<double> ms;
+        std::vector<std::vector<int>> outputs = gpu_generate_together(model, prompts, 0, &ms);
+        for (int i = 0; i < agents; i++) must(outputs[i] == answers[kinds[i % 3]].output, "same text as alone");
+        ms = std::vector<double>(ms.begin() + agents, ms.begin() + agents + steps);  // skip the prompts
+        std::sort(ms.begin(), ms.end());
+        double step = ms[steps / 2], per_second = agents * 1000 / step;
+        if (agents == 1) alone = per_second;
+        std::printf("%2d agents: %6.1f ms per step, %6.0f tokens per second, %4.1fx one agent\n", agents, step,
+                    per_second, per_second / alone);
+        std::fflush(stdout);
+    }
 }
 #endif
 
@@ -1164,10 +1336,13 @@ int main(int argc, char** argv) {
         else if (command == "gpu_layer") check_gpu_layer();
         else if (command == "gpu_generate") check_gpu_generate();
         else if (command == "gpu_benchmark") gpu_benchmark();
+        else if (command == "gpu_batch") check_gpu_batch();
+        else if (command == "gpu_batch_benchmark") gpu_batch_benchmark();
 #endif
         else {
             std::fprintf(stderr, "usage: ./engine [weights | matmul | layer | model | generate | benchmark | blocks]\n"
-                                 "built with -DGPU, also: [gpu_matmul | gpu_attend | gpu_layer | gpu_generate | gpu_benchmark]\n");
+                                 "built with -DGPU, also: [gpu_matmul | gpu_attend | gpu_layer | gpu_generate | gpu_benchmark |\n"
+                                 "                         gpu_batch | gpu_batch_benchmark]\n");
             return 1;
         }
     } catch (const std::exception& e) {

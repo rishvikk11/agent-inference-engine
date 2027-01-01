@@ -37,12 +37,15 @@ uint16_t* gpu_alloc_half(size_t count) {
 
 const __half* as_half(const uint16_t* address) { return reinterpret_cast<const __half*>(address); }
 
-// Copy a list of block numbers to the GPU.
-int* gpu_upload_list(const int* cpu, size_t count) {
+// Whole numbers, for the lists that say whose row is whose.
+int* gpu_alloc_ints(size_t count) {
     int* address;
-    check(cudaMalloc(&address, count * sizeof(int)), "gpu_upload_list");
-    check(cudaMemcpy(address, cpu, count * sizeof(int), cudaMemcpyHostToDevice), "gpu_upload_list");
+    check(cudaMalloc(&address, count * sizeof(int)), "gpu_alloc_ints");
     return address;
+}
+
+void gpu_upload_ints(int* gpu, const int* cpu, size_t count) {
+    check(cudaMemcpy(gpu, cpu, count * sizeof(int), cudaMemcpyHostToDevice), "gpu_upload_ints");
 }
 
 void gpu_free(void* address) { check(cudaFree(address), "gpu_free"); }
@@ -260,23 +263,29 @@ const int KV_SIZE = KV_HEADS * HEAD;
 const int BLOCK_TOKENS = 16;
 const size_t BLOCK_NUMBERS = size_t(BLOCK_TOKENS) * LAYERS * 2 * KV_SIZE;
 
+// The rows of a batch can belong to different agents. Two lists have one entry per row:
+//   positions: where the row's token is in its own agent's text
+//   starts:    where its agent's list of blocks starts in `blocks`, which holds all the lists end to end
+
 // Where a token's 128 numbers are: the same rule as cache_row in engine.cpp. `cache` already points at
 // one layer's keys (or values) in block 0, and they are in the same place inside every block.
-// __device__ means that kernels can call this.
+// `blocks` is one agent's list. __device__ means that kernels can call this.
 __device__ size_t token_row(const int* blocks, int token) {
     return blocks[token / BLOCK_TOKENS] * BLOCK_NUMBERS + token % BLOCK_TOKENS * KV_SIZE;
 }
 
-// Save new keys (or values) as 2-byte numbers. rows is [len, 128]; its first row is the token at
-// first_position.
-__global__ void save_rows_kernel(__half* cache, const float* rows, const int* blocks, int count, int first_position) {
+// Save new keys (or values) as 2-byte numbers, each row in its own agent's blocks. rows is [len, 128].
+__global__ void save_rows_kernel(__half* cache, const float* rows, const int* blocks, const int* starts,
+                                 const int* positions, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) cache[token_row(blocks, first_position + i / KV_SIZE) + i % KV_SIZE] = __float2half(rows[i]);
+    if (i >= count) return;
+    int t = i / KV_SIZE;  // which row
+    cache[token_row(blocks + starts[t], positions[t]) + i % KV_SIZE] = __float2half(rows[i]);
 }
 
-void gpu_save_rows(uint16_t* cache, const float* rows, const int* blocks, int len, int first_position) {
+void gpu_save_rows(uint16_t* cache, const float* rows, const int* blocks, const int* starts, const int* positions, int len) {
     int count = len * KV_SIZE;
-    save_rows_kernel<<<blocks_for(count), THREADS>>>(reinterpret_cast<__half*>(cache), rows, blocks, count, first_position);
+    save_rows_kernel<<<blocks_for(count), THREADS>>>(reinterpret_cast<__half*>(cache), rows, blocks, starts, positions, count);
     check(cudaGetLastError(), "gpu_save_rows");
 }
 
@@ -287,7 +296,7 @@ const int MAX_TOKENS = 12000;  // `percent` below must fit in the 48 KB of share
 // q is [len, 14 * 64] for the new tokens. k and v are one layer's keys and values in the cache memory,
 // where `blocks` says which block holds which tokens. blend is [len, 14 * 64].
 //
-// The simple version, best for one or a few new tokens.
+// The simple version, for a few new tokens, or for rows that belong to different agents.
 // One block per token and head, with 256 threads that work together. They split the job twice:
 // by token while scoring (thread 0 takes tokens 0, 256, 512, ...), then by result number while
 // blending: 4 helpers share each of the 64 numbers, taking every 4th token each.
@@ -295,7 +304,7 @@ const int ATTEND_THREADS = 256;
 const int BLEND_HELPERS = ATTEND_THREADS / HEAD;
 
 __global__ void attend_kernel(float* blend, const float* q, const __half* k, const __half* v,
-                              const int* blocks, int first_position) {
+                              const int* blocks, const int* starts, const int* positions) {
     // __shared__ memory is a small, fast scratchpad that every thread in the block can use.
     extern __shared__ float percent[];  // one per token this query can see; sized at launch
     __shared__ float everyone[ATTEND_THREADS];  // one slot per thread, for combining their results
@@ -303,13 +312,14 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     int t = blockIdx.x / HEADS;         // which new token
     int h = blockIdx.x % HEADS;         // which query head
     int shared = h / (HEADS / KV_HEADS);  // heads 0-6 use key/value head 0, heads 7-13 use 1
-    int position = first_position + t;  // look at tokens 0..position, never the future
+    int position = positions[t];        // look at tokens 0..position, never the future
+    const int* mine = blocks + starts[t];  // and only at this row's own agent
     const float* query = q + (t * HEADS + h) * HEAD;
 
     // 1. Score my share of the tokens, and remember the largest score I saw.
     float largest = -INFINITY;
     for (int j = me; j <= position; j += ATTEND_THREADS) {
-        const __half* key = k + token_row(blocks, j) + shared * HEAD;
+        const __half* key = k + token_row(mine, j) + shared * HEAD;
         float score = 0;
         for (int i = 0; i < HEAD; i++) score += query[i] * __half2float(key[i]);
         percent[j] = score / 8;  // 8 = sqrt(64)
@@ -333,7 +343,7 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     int number = me % HEAD, helper = me / HEAD;
     float result = 0;
     for (int j = helper; j <= position; j += BLEND_HELPERS)
-        result += percent[j] * __half2float(v[token_row(blocks, j) + shared * HEAD + number]);
+        result += percent[j] * __half2float(v[token_row(mine, j) + shared * HEAD + number]);
     everyone[me] = result;
     __syncthreads();  // wait until every helper has written its part
     if (helper == 0) {
@@ -342,20 +352,20 @@ __global__ void attend_kernel(float* blend, const float* q, const __half* k, con
     }
 }
 
+// total is the most tokens that any row looks at.
 void gpu_attend_simple(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
-                int len, int first_position) {
-    int total = first_position + len;
+                       const int* starts, const int* positions, int len, int total) {
     if (total > MAX_TOKENS) {
         std::fprintf(stderr, "gpu_attend_simple: %d tokens is over the limit of %d\n", total, MAX_TOKENS);
         std::exit(1);
     }
     // The third number in <<< >>> is the size of `percent` in bytes.
     attend_kernel<<<len * HEADS, ATTEND_THREADS, total * sizeof(float)>>>(blend, q, as_half(k), as_half(v), blocks,
-                                                                    first_position);
+                                                                          starts, positions);
     check(cudaGetLastError(), "gpu_attend_simple");
 }
 
-// The tiled version, for many new tokens. One block answers 32 tokens' queries for one head, so
+// The tiled version, for many new tokens of one agent, in order. `blocks` is that agent's list. One block answers 32 tokens' queries for one head, so
 // each key and value it fetches is used 32 times. The threads stand in the same 8 x 16 grid as in
 // the tiled multiply.
 //
@@ -453,37 +463,29 @@ __global__ void attend_tiled_kernel(float* blend, const float* q, const __half* 
 }
 
 void gpu_attend_tiled(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
-                int len, int first_position) {
+                      int len, int first_position) {
     int tiles = (len + TILE_TOKENS - 1) / TILE_TOKENS * HEADS;
     attend_tiled_kernel<<<tiles, TILE_THREADS>>>(blend, q, as_half(k), as_half(v), blocks, len, first_position);
     check(cudaGetLastError(), "gpu_attend_tiled");
 }
 
-const int ATTEND_TILED_FROM = 8;  // new tokens; below this, most of a block's work would be wasted
-
-void gpu_attend(float* blend, const float* q, const uint16_t* k, const uint16_t* v, const int* blocks,
-                int len, int first_position) {
-    if (len < ATTEND_TILED_FROM) gpu_attend_simple(blend, q, k, v, blocks, len, first_position);
-    else gpu_attend_tiled(blend, q, k, v, blocks, len, first_position);
-}
-
-// RoPE, one thread per pair of numbers. x is [len, heads * 64]; row t is the token at position
-// first_position + t. speeds holds the 32 turning speeds.
-__global__ void rotate_kernel(float* x, const float* speeds, int pairs, int heads, int first_position) {
+// RoPE, one thread per pair of numbers. x is [len, heads * 64]; row t is the token at
+// positions[t]. speeds holds the 32 turning speeds.
+__global__ void rotate_kernel(float* x, const float* speeds, const int* positions, int pairs, int heads) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const int HALF = HEAD / 2;
     int pair = i % HALF;
     int t = i / (heads * HALF);
     float* head = x + i / HALF * HEAD;  // the 64 numbers my pair belongs to
-    float angle = (first_position + t) * speeds[pair];
+    float angle = positions[t] * speeds[pair];
     float a = head[pair], b = head[pair + HALF];
     head[pair] = a * cosf(angle) - b * sinf(angle);
     head[pair + HALF] = b * cosf(angle) + a * sinf(angle);
 }
 
-void gpu_rotate(float* x, const float* speeds, int len, int heads, int first_position) {
+void gpu_rotate(float* x, const float* speeds, const int* positions, int len, int heads) {
     int pairs = len * heads * HEAD / 2;
-    rotate_kernel<<<blocks_for(pairs), THREADS>>>(x, speeds, pairs, heads, first_position);
+    rotate_kernel<<<blocks_for(pairs), THREADS>>>(x, speeds, positions, pairs, heads);
     check(cudaGetLastError(), "gpu_rotate");
 }
